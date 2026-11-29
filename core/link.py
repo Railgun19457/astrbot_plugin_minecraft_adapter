@@ -7,7 +7,6 @@ import base64
 import hashlib
 import hmac
 import json
-import logging
 import os
 import re
 import secrets
@@ -22,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
+from astrbot.api import logger
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -35,7 +35,6 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-log = logging.getLogger(__name__)
 _DOMAIN = b"astrbot-minecraft/v1/"
 MAX_FRAME = 65_536
 MAX_PAYLOAD = 47_000
@@ -262,7 +261,7 @@ class Link:
                         and self.store.trusted(self.endpoint.id, self.endpoint.role)
                     ):
                         renew = not renew
-                    log.warning("Minecraft %s: %s", self.endpoint.id, error.code)
+                    logger.warning(f"Minecraft {self.endpoint.id}: {error.code}")
                 except (
                     aiohttp.ClientError,
                     TimeoutError,
@@ -271,9 +270,8 @@ class Link:
                     InvalidSignature,
                     InvalidTag,
                 ):
-                    log.warning(
-                        "Minecraft %s: connection or authentication failed",
-                        self.endpoint.id,
+                    logger.warning(
+                        f"Minecraft {self.endpoint.id}: connection or authentication failed"
                     )
                 await asyncio.sleep(delay)
                 delay = min(30, delay * 2)
@@ -313,8 +311,8 @@ class Link:
                         if not events.full():
                             events.put_nowait((operation, data))
                         else:
-                            log.warning(
-                                "Minecraft %s: event queue is full", self.endpoint.id
+                            logger.warning(
+                                f"Minecraft {self.endpoint.id}: event queue is full"
                             )
                     else:
                         raise LinkError("protocol", "Unexpected message type")
@@ -336,8 +334,8 @@ class Link:
             operation, data = await events.get()
             try:
                 await self._event_handler(operation, data)
-            except Exception:
-                log.exception("Minecraft %s: event handling failed", self.endpoint.id)
+            except Exception:  # noqa: BLE001 - Isolate per-event handler failures.
+                logger.exception(f"Minecraft {self.endpoint.id}: event handling failed")
 
     async def request(self, operation: str, data: dict | None = None) -> dict:
         if operation not in self.capabilities:
