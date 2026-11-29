@@ -1,5 +1,9 @@
 # 更新日志
 
+## v3.0.1
+
+- 将 `core/link.py` 统一改为使用 `astrbot.api.logger` 记录日志，符合 AstrBot 插件开发规范。
+
 ## v3.0.0
 
 - 适配全新 `AstrBotAdapter` v3 安全加密协议（Ed25519 + X25519 + AES-256-GCM），支持首次一次性配对后自动持久化公钥与断线重连，允许直接配置 `ws://` 或 `wss://`。
