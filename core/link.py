@@ -61,7 +61,8 @@ def endpoint_url(value: str) -> str:
         raise ValueError("Expected a WebSocket URL without whitespace")
     parsed = urlsplit(value)
     if (
-        not parsed.hostname
+        parsed.scheme not in {"ws", "wss"}
+        or not parsed.hostname
         or not parsed.path.startswith("/")
         or parsed.username is not None
         or parsed.password is not None
@@ -69,12 +70,10 @@ def endpoint_url(value: str) -> str:
         or parsed.fragment
         or parsed.port == 0
     ):
-        raise ValueError("Expected a WebSocket URL with a path and no URL credentials")
-    if parsed.scheme == "wss":
-        return value
-    if parsed.scheme == "ws" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
-        return value
-    raise ValueError("Remote endpoints must use wss://")
+        raise ValueError(
+            "Expected a ws:// or wss:// URL with a path and no URL credentials"
+        )
+    return value
 
 
 def encode(value: bytes) -> str:

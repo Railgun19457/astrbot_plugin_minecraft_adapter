@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from astrbot.api import AstrBotConfig
 from astrbot_plugin_minecraft_adapter import main
-from astrbot_plugin_minecraft_adapter.link import LinkError
-from astrbot_plugin_minecraft_adapter.server_config import ServerEntry
+from astrbot_plugin_minecraft_adapter.core.config import ServerEntry
+from astrbot_plugin_minecraft_adapter.core.link import LinkError
 
 UMO = "onebot:GroupMessage:1"
 
@@ -110,57 +110,6 @@ def test_manual_model_and_admin_command_lists():
     asyncio.run(check())
 
 
-def test_custom_command_validates_placeholders_for_all_members():
-    async def check():
-        plugin = main.MinecraftAdapter(SimpleNamespace(), {})
-        plugin.entries["survival"] = entry(
-            commands={
-                "enabled": True,
-                "custom_commands": [
-                    {
-                        "id": "reward",
-                        "command": "give {sender} {item} {count}",
-                        "parameters": [
-                            {
-                                "name": "item",
-                                "__template_key": "choice",
-                                "choices": ["minecraft:apple"],
-                            },
-                            {
-                                "name": "count",
-                                "__template_key": "integer",
-                                "min": 1,
-                                "max": 2,
-                            },
-                        ],
-                    }
-                ],
-            }
-        )
-        rpc = AsyncMock(return_value={"accepted": True, "output": ["ok"]})
-        plugin.links["survival"] = SimpleNamespace(request=rpc)
-        event = session()
-        assert "/mc action @survival reward" in await anext(plugin.list_actions(event))
-        assert "游戏账号" in await anext(
-            plugin.action(event, "reward item=minecraft:apple count=1")
-        )
-        key = plugin.binding_key("survival", UMO, "member")
-        plugin.bindings[key] = {"name": "Alex"}
-        assert "整数" in await anext(
-            plugin.action(event, "reward item=minecraft:apple count=9")
-        )
-        rpc.assert_not_awaited()
-        assert (
-            await anext(plugin.action(event, "reward item=minecraft:apple count=2"))
-            == "ok"
-        )
-        rpc.assert_awaited_once_with(
-            "command.run", {"command": "give Alex minecraft:apple 2"}
-        )
-
-    asyncio.run(check())
-
-
 def test_saved_shortcut_list_accepts_positional_arguments_and_embedded_placeholders(
     tmp_path,
 ):
@@ -171,8 +120,8 @@ def test_saved_shortcut_list_accepts_positional_arguments_and_embedded_placehold
 
     path = str(tmp_path / "config.json")
     config = AstrBotConfig(config_path=path, schema=schema)
-    head = "head <&player&><<>>give {sender} minecraft:player_head[minecraft:profile='<&player&>'] 1"
-    warp = "传送 <&x&> <&y&> <&z&><<>>tp {sender} {x} <&y&> {z}"
+    head = "head <&target&> <&player&><<>>give <&target&> minecraft:player_head[minecraft:profile='<&player&>'] 1"
+    warp = "传送 <&target&> <&x&> <&y&> <&z&><<>>tp <&target&> {x} <&y&> {z}"
     config["mc_servers"] = [
         {
             "__template_key": "standalone",
@@ -201,20 +150,13 @@ def test_saved_shortcut_list_accepts_positional_arguments_and_embedded_placehold
         event = session()
         event.get_message_str = lambda: "head"
         usage = await anext(plugin.on_message(event))
-        assert "自定义指令用法" in usage and "head <&player&>" in usage
-        event.get_message_str = lambda: "HEAD   Steve"
+        assert "自定义指令用法" in usage and "head <&target&> <&player&>" in usage
+        event.get_message_str = lambda: "HEAD Alex  Steve"
         ambiguous = await anext(plugin.on_message(event))
-        assert (
-            "@survival HEAD   Steve" in ambiguous
-            and "@creative HEAD   Steve" in ambiguous
-        )
+        assert "1. @survival" in ambiguous and "2. @creative" in ambiguous
         request.assert_not_awaited()
         other.assert_not_awaited()
-        event.get_message_str = lambda: "@survival head Steve"
-        assert "验证游戏账号" in await anext(plugin.on_message(event))
-        plugin.bindings[plugin.binding_key("survival", UMO, "member")] = {
-            "name": "Alex"
-        }
+        event.get_message_str = lambda: "1"
         assert await anext(plugin.on_message(event)) == "[survival] ok"
         request.assert_awaited_once_with(
             "command.run",
@@ -222,39 +164,25 @@ def test_saved_shortcut_list_accepts_positional_arguments_and_embedded_placehold
                 "command": "give Alex minecraft:player_head[minecraft:profile='Steve'] 1",
             },
         )
-        event.get_message_str = lambda: "传送 ~1.5 65 -6.5"
+        request.reset_mock()
+        event.get_message_str = lambda: "@survival head Alex Steve"
+        assert await anext(plugin.on_message(event)) == "[survival] ok"
+        request.assert_awaited_once_with(
+            "command.run",
+            {
+                "command": "give Alex minecraft:player_head[minecraft:profile='Steve'] 1",
+            },
+        )
+        event.get_message_str = lambda: "传送 Alex ~1.5 65 -6.5"
         await anext(plugin.on_message(event))
         request.assert_awaited_with("command.run", {"command": "tp Alex ~1.5 65 -6.5"})
         request.reset_mock()
-        event.get_message_str = lambda: "@survival head Steve']"
+        event.get_message_str = lambda: "@survival head Alex Steve']"
         assert "需要一个参数" in await anext(plugin.on_message(event))
         request.assert_not_awaited()
         other.assert_not_awaited()
 
     asyncio.run(check())
-
-
-def test_structured_action_can_also_use_a_parameterized_trigger():
-    command = entry(
-        commands={
-            "custom_commands": [
-                {
-                    "id": "clock",
-                    "trigger": "时间",
-                    "command": "time query {clock}",
-                    "parameters": [
-                        {
-                            "name": "clock",
-                            "__template_key": "choice",
-                            "choices": ["daytime"],
-                        }
-                    ],
-                }
-            ]
-        }
-    ).custom_commands["clock"]
-    values = command.match(["时间", "daytime"])
-    assert command.render(command.validate(values)) == "time query daytime"
 
 
 def test_server_number_replays_once_for_requesting_sender():
@@ -320,7 +248,7 @@ def test_velocity_backend_command_routes_without_model_admin_check():
             "command.run", {"target": "lobby", "command": "list"}
         )
         event.get_message_str = lambda: "@network/lobby time-now"
-        assert await anext(plugin.on_message(event)) == "[network] ok"
+        assert await anext(plugin.on_message(event)) == "[network/lobby] ok"
         request.assert_awaited_with(
             "command.run", {"target": "lobby", "command": "time query daytime"}
         )
@@ -402,8 +330,154 @@ def test_public_preset_cannot_overlap_management_commands():
         entry(
             commands={
                 "admin_commands": ["whitelist"],
-                "custom_commands": [
-                    {"id": "public", "command": "minecraft:whitelist list"}
-                ],
+                "custom_commands": ["白名单<<>>minecraft:whitelist list"],
             }
         )
+
+
+def test_velocity_custom_commands_default_param_and_interactive_selection():
+    async def check():
+        plugin = main.MinecraftAdapter(SimpleNamespace(), {})
+        plugin.entries["Velocity"] = ServerEntry.parse(
+            {
+                "__template_key": "velocity",
+                "server": {
+                    "server_id": "Velocity",
+                    "url": "ws://127.0.0.1:8765/astrbot",
+                },
+                "message": {"target_sessions": [UMO]},
+                "cmd": {
+                    "enabled": True,
+                    "custom_commands": [
+                        "tp <&target&> <&X&> <&y&> <&z&><<>>tp <&target&> <&X&> <&y&> <&z&>",
+                        "wtp <&target&> <&x&> <&y&> <&z&><<>>@survival tp {target} {x} {y} {z}",
+                        "stp <&server&> <&target&> <&x&> <&y&> <&z&><<>>@<&server&> tp <&target&> <&x&> <&y&> <&z&>",
+                        "glist<<>>@Velocity glist",
+                    ],
+                },
+            }
+        )
+
+        async def rpc(operation, data=None):
+            if operation == "server.list":
+                return {"servers": ["creative", "survival"]}
+            return {"accepted": True, "output": ["ok"]}
+
+        request = AsyncMock(side_effect=rpc)
+        plugin.links["Velocity"] = SimpleNamespace(request=request)
+        event = session()
+
+        # Missing target server prompts 60-second numbered backend selection.
+        event.get_message_str = lambda: "tp Alex 0 100 0"
+        prompt = await anext(plugin.on_message(event))
+        assert "1. @Velocity/creative" in prompt and "2. @Velocity/survival" in prompt
+        event.get_message_str = lambda: "2"
+        assert await anext(plugin.on_message(event)) == "[Velocity/survival] ok"
+        request.assert_awaited_with(
+            "command.run", {"target": "survival", "command": "tp Alex 0 100 0"}
+        )
+
+        # Fixed default target runs directly and can be overridden via @backend shorthand.
+        event.get_message_str = lambda: "wtp Alex 1 2 3"
+        assert await anext(plugin.on_message(event)) == "[Velocity/survival] ok"
+        request.assert_awaited_with(
+            "command.run", {"target": "survival", "command": "tp Alex 1 2 3"}
+        )
+        event.get_message_str = lambda: "@creative wtp Alex 1 2 3"
+        assert await anext(plugin.on_message(event)) == "[Velocity/creative] ok"
+        request.assert_awaited_with(
+            "command.run", {"target": "creative", "command": "tp Alex 1 2 3"}
+        )
+
+        # Parameterized target routes dynamically by argument.
+        event.get_message_str = lambda: "stp creative Alex 4 5 6"
+        assert await anext(plugin.on_message(event)) == "[Velocity/creative] ok"
+        request.assert_awaited_with(
+            "command.run", {"target": "creative", "command": "tp Alex 4 5 6"}
+        )
+
+        # Hardcoded proxy target runs directly on Velocity without backend target.
+        event.get_message_str = lambda: "glist"
+        assert await anext(plugin.on_message(event)) == "[Velocity] ok"
+        request.assert_awaited_with("command.run", {"command": "glist"})
+
+    asyncio.run(check())
+
+
+def test_scoped_command_rules_for_manual_admin_and_model_lists():
+    async def check():
+        plugin = main.MinecraftAdapter(
+            SimpleNamespace(),
+            {
+                "llm_tools": {
+                    "enabled_tools": ["command"],
+                    "cmd_list": ["list", "@survival:tp", "@Velocity/creative:give"],
+                }
+            },
+        )
+        plugin.entries["Velocity"] = ServerEntry.parse(
+            {
+                "__template_key": "velocity",
+                "server": {
+                    "server_id": "Velocity",
+                    "url": "ws://127.0.0.1:8765/astrbot",
+                },
+                "message": {"target_sessions": [UMO]},
+                "cmd": {
+                    "enabled": True,
+                    "cmd_list": ["list", "@survival:tp", "@Velocity:glist"],
+                    "admin_commands": ["@survival:give"],
+                    "custom_commands": [
+                        "head <&target&> <&player&><<>>@creative give {target} minecraft:player_head[minecraft:profile='{player}'] 1"
+                    ],
+                },
+            }
+        )
+        request = AsyncMock(return_value={"accepted": True, "output": ["ok"]})
+        plugin.links["Velocity"] = SimpleNamespace(request=request)
+        event = session()
+
+        # Manual cmd_list: @survival:tp allows survival (including minecraft:tp), denies creative.
+        assert (
+            await anext(plugin.command(event, "@Velocity/survival minecraft:tp a b"))
+            == "ok"
+        )
+        assert "允许执行" in await anext(
+            plugin.command(event, "@Velocity/creative tp a b")
+        )
+        # @Velocity:glist allows proxy itself, denies backends.
+        assert await anext(plugin.command(event, "@Velocity glist")) == "ok"
+        assert "允许执行" in await anext(
+            plugin.command(event, "@Velocity/survival glist")
+        )
+
+        # Admin list: @survival:give requires admin on survival, allows preset on creative.
+        assert "仅管理员" in await anext(
+            plugin.command(event, "@Velocity/survival give Alex stone 1")
+        )
+        event.get_message_str = lambda: "head Alex Steve"
+        assert await anext(plugin.on_message(event)) == "[Velocity/creative] ok"
+        event.get_message_str = lambda: "@Velocity/survival head Alex Steve"
+        assert "仅管理员" in await anext(plugin.on_message(event))
+
+        # Model list: @survival:tp and @Velocity/creative:give are scoped per server.
+        assert json.loads(
+            await plugin.command_tool(event, "tp a b", "@Velocity/survival")
+        )["accepted"]
+        assert (
+            json.loads(
+                await plugin.command_tool(event, "tp a b", "@Velocity/creative")
+            )["error"]
+            == "command_denied"
+        )
+        assert json.loads(
+            await plugin.command_tool(event, "give a stone 1", "@Velocity/creative")
+        )["accepted"]
+        assert (
+            json.loads(
+                await plugin.command_tool(event, "give a stone 1", "@Velocity/survival")
+            )["error"]
+            == "command_denied"
+        )
+
+    asyncio.run(check())

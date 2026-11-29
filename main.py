@@ -1,14 +1,9 @@
 """AstrBot entry point and Minecraft session routing."""
 
 import asyncio
-import base64
 import json
-import os
-import secrets
-import tempfile
 from collections.abc import Iterator
 from functools import partial
-from pathlib import Path
 from time import monotonic
 
 from astrbot.api import AstrBotConfig, logger
@@ -17,13 +12,13 @@ from astrbot.api.message_components import Image
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.star.filter.command import GreedyStr
 
-from . import mc_platform
-from .actions import PLAYER_NAME, CommandList, CustomCommand, command_root, matches_root
-from .cards import AvatarCache, render_card, server_icon
-from .link import IdentityStore, Link, LinkError, node_id
-from .model_tools import build_tools
-from .native_link import NativeEndpoint, NativeLink
-from .server_config import ServerEntry, identifiers, object_section
+from .core import platform as mc_platform
+from .core.actions import CommandList, CustomCommand, command_root, matches_rule
+from .core.cards import AvatarCache, render_card, server_icon
+from .core.config import ServerEntry, identifiers, object_section
+from .core.link import IdentityStore, Link, LinkError, node_id
+from .core.native_link import NativeEndpoint, NativeLink
+from .tools.llm_tools import build_tools
 
 
 class ForwardingFilter(filter.CustomFilter):
@@ -47,12 +42,9 @@ class MinecraftAdapter(Star):
         self.links: dict[str, Link | NativeLink] = {}
         self.tasks: list[asyncio.Task] = []
         self.avatars = AvatarCache()
-        self.bindings: dict[str, dict] = {}
-        self.pending_bindings: dict[str, tuple[float, str, str, str, str]] = {}
         self.pending_choices: dict[
             tuple[str, str], tuple[float, tuple[str, ...], str, str]
         ] = {}
-        self.binding_path: Path
         tools = object_section(config, "llm_tools")
         self.selected_tools = identifiers(tools, "enabled_tools")
         self.model_commands = CommandList.parse(tools, "llm_tools")
@@ -62,9 +54,6 @@ class MinecraftAdapter(Star):
         client = node_id(self.config.get("client_id", "astrbot-main"))
         directory = StarTools.get_data_dir("astrbot_plugin_minecraft_adapter") / "v3_2"
         identity = None
-        self.binding_path = directory / "bindings.json"
-        if self.binding_path.exists():
-            self.bindings = json.loads(self.binding_path.read_text(encoding="utf-8"))
         for index, row in enumerate(self.config.get("mc_servers", []), 1):
             if isinstance(row, dict) and not row.get("enabled", True):
                 continue
@@ -156,26 +145,25 @@ class MinecraftAdapter(Star):
     ) -> None:
         endpoint = entry.endpoint.id
         backend = data.get("server", "") if entry.endpoint.role == "velocity" else ""
-        if entry.endpoint.role == "velocity" and not backend:
-            return
         route = f"{endpoint}/{backend}" if backend else endpoint
-        if operation == "player.bind":
-            await self.confirm_binding(endpoint, data)
-            return
         platform = self.context.get_platform("minecraft")
         publish = getattr(platform, "publish", None)
         if operation == "ai.request" and entry.ai:
             if callable(publish):
-                publish(route, data, ai=True)
+                publish(endpoint, data, private=True, wake=True)
             else:
                 await self.send_game_reply(
-                    route, data["uuid"], "AstrBot 的 Minecraft 平台尚未启用。"
+                    endpoint, data["uuid"], "AstrBot 的 Minecraft 平台尚未启用。"
                 )
             return
-        if operation == "chat.message" and data["text"].strip():
-            if callable(publish):
-                publish(route, data, ai=False)
-            if not entry.bridge:
+        if operation == "chat.message":
+            chat_text = data.get("text", "").strip()
+            if entry.ai and chat_text and callable(publish):
+                publish(endpoint, data, private=False, wake=bool(data.get("wake")))
+            if not entry.bridge or not data.get("bridge", True):
+                return
+            bridge_text = data.get("bridge_text", chat_text).strip()
+            if not bridge_text:
                 return
             text = entry.chat_format.format(
                 server=route,
@@ -185,13 +173,15 @@ class MinecraftAdapter(Star):
                 player_name=data["name"],
                 player_id=data["uuid"],
                 uuid=data["uuid"],
-                message=data["text"],
+                message=bridge_text,
             )
         elif entry.player_events and operation in {
             "player.join",
             "player.leave",
             "player.switch",
         }:
+            if entry.endpoint.role == "velocity" and not backend:
+                return
             if operation == "player.switch":
                 text = f"[{route}] {data['name']} 切换到了此子服"
             else:
@@ -258,7 +248,7 @@ class MinecraftAdapter(Star):
                 if (
                     entry.endpoint.role == "velocity"
                     and backend
-                    and (not game or backend == current)
+                    and (not game or not current or backend == current)
                 ):
                     try:
                         return entry, node_id(backend)
@@ -268,7 +258,7 @@ class MinecraftAdapter(Star):
                 proxies = [
                     entry for entry in entries if entry.endpoint.role == "velocity"
                 ]
-                if game:
+                if game and current:
                     matches = proxies if name == current else []
                 else:
                     names = await asyncio.gather(
@@ -356,45 +346,6 @@ class MinecraftAdapter(Star):
     def is_command_admin(event: AstrMessageEvent, entry: ServerEntry) -> bool:
         return event.unified_msg_origin in entry.admin_umos or event.is_admin()
 
-    def binding_key(self, endpoint: str, session: str, sender: str) -> str:
-        return json.dumps([endpoint, session, sender], ensure_ascii=False)
-
-    def write_bindings(self, bindings: dict) -> None:
-        descriptor, filename = tempfile.mkstemp(
-            prefix=".bindings-", dir=self.binding_path.parent
-        )
-        temporary = Path(filename)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(bindings, stream, ensure_ascii=False, indent=2)
-            temporary.replace(self.binding_path)
-            self.bindings = bindings
-        finally:
-            temporary.unlink(missing_ok=True)
-
-    async def confirm_binding(self, endpoint: str, data: dict) -> None:
-        code = data["code"]
-        route = f"{endpoint}/{data['server']}" if data.get("server") else endpoint
-        pending = self.pending_bindings.get(code)
-        if pending is None or pending[0] <= monotonic():
-            self.pending_bindings.pop(code, None)
-            await self.send_game_reply(route, data["uuid"], "验证码无效或已过期。")
-            return
-        _, expected_endpoint, expected_player, session, sender = pending
-        if expected_endpoint != endpoint or expected_player != data["uuid"]:
-            await self.send_game_reply(
-                route, data["uuid"], "验证码与当前游戏账号不匹配。"
-            )
-            return
-        key = self.binding_key(endpoint, session, sender)
-        self.write_bindings(
-            {**self.bindings, key: {"uuid": data["uuid"], "name": data["name"]}}
-        )
-        del self.pending_bindings[code]
-        await self.send_to_session(
-            session, f"[{endpoint}] 已验证游戏账号 {data['name']}。"
-        )
-
     async def execute(
         self,
         event: AstrMessageEvent,
@@ -412,13 +363,14 @@ class MinecraftAdapter(Star):
         if not isinstance(command, str) or not command or len(command) > 256:
             raise LinkError("bad_request", "请输入 1 至 256 字符的服务器指令")
         root = command_root(command)
+        endpoint = entry.endpoint.id
         if source == "model":
-            if not self.model_commands.allows(root):
+            if not self.model_commands.allows(root, endpoint, backend):
                 raise LinkError("command_denied", "此指令不在模型允许执行的范围内")
-        elif matches_root(entry.admin_commands, root):
+        elif matches_rule(entry.admin_commands, root, endpoint, backend):
             if not self.is_command_admin(event, entry):
                 raise LinkError("admin_required", "此指令仅管理员可执行")
-        elif source == "manual" and not entry.commands.allows(root):
+        elif source == "manual" and not entry.commands.allows(root, endpoint, backend):
             raise LinkError("command_denied", "此指令不在当前会话允许执行的范围内")
         try:
             return await self.query(entry, backend, "command.run", {"command": command})
@@ -428,51 +380,6 @@ class MinecraftAdapter(Star):
                     "command_unknown", "指令结果未知，请先确认游戏服状态。"
                 ) from error
             raise
-
-    async def run_action(
-        self,
-        event: AstrMessageEvent,
-        entry: ServerEntry,
-        action: CustomCommand,
-        backend: str = "",
-        *,
-        parameters: dict | None = None,
-    ) -> dict:
-        if not self.can_command(event, entry):
-            raise LinkError("command_denied", "当前会话未开启远程指令")
-        values = action.validate({} if parameters is None else parameters)
-        if action.needs_binding:
-            if isinstance(entry.endpoint, NativeEndpoint):
-                raise LinkError(
-                    "unsupported", "使用 {sender} 的指令需要服务端适配器验证游戏账号"
-                )
-            player = self.bindings.get(
-                self.binding_key(
-                    entry.endpoint.id, event.unified_msg_origin, event.get_sender_id()
-                )
-            )
-            if not player or not PLAYER_NAME.fullmatch(player["name"]):
-                raise LinkError("binding_required", "请先使用 /mc bind 验证游戏账号")
-            values["sender"] = player["name"]
-        for name, parameter in action.parameters.items():
-            if parameter.kind == "player":
-                online = await self.query(
-                    entry,
-                    backend,
-                    "player.detail",
-                    {"player": values[name], "online_only": True},
-                )
-                canonical = online.get("name", "")
-                if (
-                    online.get("offline")
-                    or not isinstance(canonical, str)
-                    or not PLAYER_NAME.fullmatch(canonical)
-                ):
-                    raise LinkError("invalid_parameters", f"{name} 的游戏账号格式无效")
-                values[name] = canonical
-        return await self.execute(
-            event, entry, action.render(values), backend, source="preset"
-        )
 
     @staticmethod
     def command_result(data: dict) -> str:
@@ -489,30 +396,54 @@ class MinecraftAdapter(Star):
         )
 
     def shortcuts(
-        self, event: AstrMessageEvent
-    ) -> tuple[list[tuple[ServerEntry, str, CustomCommand, dict[str, str]]], list[str]]:
+        self, event: AstrMessageEvent, text: str | None = None
+    ) -> tuple[
+        list[tuple[ServerEntry, str, CustomCommand, dict[str, str], bool, bool]],
+        list[str],
+    ]:
         matches = []
         usages = []
         if not self.is_external_message(event):
             return matches, usages
-        target, body = self.split_target(event.get_message_str())
+        target, body = self.split_target(
+            event.get_message_str() if text is None else text
+        )
         endpoint_name, separator, backend = target.removeprefix("@").partition("/")
-        if separator:
+        if target:
             try:
-                node_id(backend)
+                node_id(endpoint_name)
+                if separator:
+                    node_id(backend)
             except ValueError:
                 return matches, usages
         words = body.split()
         if not words:
             return matches, usages
-        for entry in self.visible(event):
+        entries = [
+            entry for entry in self.visible(event) if self.can_command(event, entry)
+        ]
+        direct_entry = bool(
+            target
+            and not separator
+            and any(entry.endpoint.id == endpoint_name for entry in entries)
+        )
+        for entry in entries:
             endpoint = entry.endpoint.id
-            if (
-                (target and endpoint_name != endpoint)
-                or (backend and entry.endpoint.role != "velocity")
-                or not self.can_command(event, entry)
-            ):
-                continue
+            matched_backend = ""
+            explicit_target = bool(target)
+            shorthand = False
+            if target:
+                if separator:
+                    if endpoint_name != endpoint or entry.endpoint.role != "velocity":
+                        continue
+                    matched_backend = backend
+                elif endpoint_name == endpoint:
+                    pass
+                elif not direct_entry and entry.endpoint.role == "velocity":
+                    matched_backend = endpoint_name
+                    shorthand = True
+                else:
+                    continue
             for action in entry.custom_commands.values():
                 if (
                     not action.trigger_tokens
@@ -523,8 +454,148 @@ class MinecraftAdapter(Star):
                 if values is None:
                     usages.append(f"{target or '@' + endpoint} {action.trigger}")
                 else:
-                    matches.append((entry, backend, action, values))
+                    matches.append(
+                        (
+                            entry,
+                            matched_backend,
+                            action,
+                            values,
+                            explicit_target,
+                            shorthand,
+                        )
+                    )
         return matches, usages
+
+    async def shortcut(self, event: AstrMessageEvent, text: str):
+        matches, usages = self.shortcuts(event, text)
+        _, body = self.split_target(text)
+        if not matches:
+            if usages:
+                yield event.plain_result("自定义指令用法：\n" + "\n".join(usages))
+            return
+        shorthand_entries = [
+            entry for entry, _, _, _, _, shorthand in matches if shorthand
+        ]
+        backend_cache: dict[str, list[str]] = {}
+        if shorthand_entries:
+            unique = list(
+                {entry.endpoint.id: entry for entry in shorthand_entries}.values()
+            )
+            lists = await asyncio.gather(
+                *(self.proxy_backends(entry) for entry in unique)
+            )
+            backend_cache = {
+                entry.endpoint.id: names
+                for entry, names in zip(unique, lists, strict=True)
+            }
+            matches = [
+                item
+                for item in matches
+                if not item[5] or item[1] in backend_cache[item[0].endpoint.id]
+            ]
+            if not matches:
+                yield event.plain_result("当前会话无法访问该服务器")
+                return
+
+        candidates: list[
+            tuple[str, ServerEntry, str, CustomCommand, dict[str, str]]
+        ] = []
+        try:
+            for (
+                entry,
+                matched_backend,
+                custom,
+                values,
+                explicit_target,
+                _,
+            ) in matches:
+                validated = custom.validate(values)
+                endpoint = entry.endpoint.id
+                if matched_backend:
+                    candidates.append(
+                        (
+                            f"@{endpoint}/{matched_backend}",
+                            entry,
+                            matched_backend,
+                            custom,
+                            validated,
+                        )
+                    )
+                elif custom.target:
+                    rule_target = custom.render_target(validated)
+                    if entry.endpoint.role == "velocity":
+                        if "/" in rule_target:
+                            target_ep, _, target_bk = rule_target.partition("/")
+                            if target_ep != endpoint:
+                                raise LinkError(
+                                    "unknown_target", "当前会话无法访问该服务器"
+                                )
+                            resolved_backend = target_bk
+                        elif rule_target == endpoint:
+                            resolved_backend = ""
+                        else:
+                            resolved_backend = rule_target
+                        label = (
+                            f"@{endpoint}/{resolved_backend}"
+                            if resolved_backend
+                            else f"@{endpoint}"
+                        )
+                        candidates.append(
+                            (label, entry, resolved_backend, custom, validated)
+                        )
+                    else:
+                        if rule_target != endpoint:
+                            raise LinkError(
+                                "unknown_target", "当前会话无法访问该服务器"
+                            )
+                        candidates.append(
+                            (f"@{endpoint}", entry, "", custom, validated)
+                        )
+                elif not explicit_target and entry.endpoint.role == "velocity":
+                    backends = backend_cache.get(endpoint)
+                    if backends is None:
+                        backends = await self.proxy_backends(entry)
+                        backend_cache[endpoint] = backends
+                    if backends:
+                        for backend_name in backends:
+                            candidates.append(
+                                (
+                                    f"@{endpoint}/{backend_name}",
+                                    entry,
+                                    backend_name,
+                                    custom,
+                                    validated,
+                                )
+                            )
+                    else:
+                        candidates.append(
+                            (f"@{endpoint}", entry, "", custom, validated)
+                        )
+                else:
+                    candidates.append((f"@{endpoint}", entry, "", custom, validated))
+        except LinkError as error:
+            prefix = f"[{matches[0][0].endpoint.id}] " if len(matches) == 1 else ""
+            yield event.plain_result(f"{prefix}{error}")
+            return
+
+        if len(candidates) > 1:
+            choices = tuple(label for label, *_ in candidates)
+            yield event.plain_result(
+                str(self.target_choice(event, choices, ("shortcut", body)))
+            )
+            return
+
+        _, entry, backend, custom, validated = candidates[0]
+        route = f"{entry.endpoint.id}/{backend}" if backend else entry.endpoint.id
+        try:
+            command_text = custom.render(validated)
+            result = await self.execute(
+                event, entry, command_text, backend, source="preset"
+            )
+            reply = self.command_result(result)
+        except LinkError as error:
+            reply = str(error)
+        yield event.plain_result(f"[{route}] {reply}")
 
     def forwarding(self, event: AstrMessageEvent) -> Iterator[tuple[ServerEntry, str]]:
         if not self.is_external_message(event):
@@ -549,36 +620,9 @@ class MinecraftAdapter(Star):
                 yield reply
             return
         matches, usages = self.shortcuts(event)
-        if len(matches) > 1:
-            targets = {entry.endpoint.id for entry, _, _, _ in matches}
-            if len(targets) == len(matches):
-                suggestions = [
-                    f"@{entry.endpoint.id} {event.get_message_str().strip()}"
-                    for entry, _, _, _ in matches
-                ]
-            else:
-                suggestions = [
-                    f"/mc action @{entry.endpoint.id}{'/' + backend if backend else ''} {action.id} "
-                    + " ".join(f"{key}={value}" for key, value in values.items())
-                    for entry, backend, action, values in matches
-                ]
-            yield event.plain_result(
-                "请选择一条自定义指令：\n" + "\n".join(suggestions)
-            )
-            return
-        if matches:
-            entry, backend, action, values = matches[0]
-            try:
-                result = await self.run_action(
-                    event, entry, action, backend, parameters=values
-                )
-                reply = self.command_result(result)
-            except LinkError as error:
-                reply = str(error)
-            yield event.plain_result(f"[{entry.endpoint.id}] {reply}")
-            return
-        if usages:
-            yield event.plain_result("自定义指令用法：\n" + "\n".join(usages))
+        if matches or usages:
+            async for reply in self.shortcut(event, event.get_message_str()):
+                yield reply
             return
 
         mark = False
@@ -635,15 +679,6 @@ class MinecraftAdapter(Star):
             "/mc list [@服务器] · 查看在线玩家",
             "/mc player [@服务器] <玩家> · 查看玩家详情",
         ]
-        if event.get_platform_name() != "minecraft" and any(
-            entry.endpoint.role != "native" for entry in entries
-        ):
-            lines.extend(
-                (
-                    "/mc bind [@服务器] <玩家> · 验证游戏账号",
-                    "/mc unbind [@服务器] · 解除绑定",
-                )
-            )
         if any(
             entry.endpoint.role != "native" and self.is_command_admin(event, entry)
             for entry in entries
@@ -653,21 +688,25 @@ class MinecraftAdapter(Star):
             if self.can_command(event, entry):
                 if (
                     entry.commands.mode == "black"
-                    or entry.commands.roots
+                    or entry.commands.rules
                     or (entry.admin_commands and self.is_command_admin(event, entry))
                 ):
                     lines.append(
                         f"/mc cmd @{entry.endpoint.id} <指令> · 执行控制台指令"
                     )
-                if entry.custom_commands:
-                    lines.append(
-                        f"/mc actions @{entry.endpoint.id} · 查看并使用预设动作"
-                    )
-                lines.extend(
-                    f"{action.trigger} · {entry.endpoint.id}"
-                    for action in entry.custom_commands.values()
-                    if action.trigger
-                )
+                for custom in entry.custom_commands.values():
+                    if not custom.trigger:
+                        continue
+                    route = entry.endpoint.id
+                    if custom.target and not custom.has_dynamic_target():
+                        if "/" in custom.target:
+                            route = custom.target
+                        elif (
+                            entry.endpoint.role == "velocity"
+                            and custom.target != entry.endpoint.id
+                        ):
+                            route = f"{entry.endpoint.id}/{custom.target}"
+                    lines.append(f"{custom.trigger} · {route}")
         yield event.plain_result("\n".join(lines))
 
     def uses_cards(self, event: AstrMessageEvent) -> bool:
@@ -705,12 +744,156 @@ class MinecraftAdapter(Star):
             "\n".join([card["title"], *(f"{label}：{value}" for label, value in rows)])
         )
 
+    @staticmethod
+    def format_timestamp(value: str | None) -> str | None:
+        if not isinstance(value, str) or not value:
+            return None
+        return value[:16].replace("T", " ")
+
+    def _status_node(
+        self,
+        node: dict,
+        *,
+        fallback_icon: str | None = None,
+        include_assets: bool = False,
+    ) -> dict:
+        version = f"{node.get('platform', '')} {node.get('minecraft', '')}".strip()
+        icon = None
+        if include_assets:
+            icon = server_icon(node.get("icon"))
+            if icon is None and node.get("same_icon"):
+                icon = fallback_icon
+        memory_pct = node.get("memory_percent")
+        memory_mb = node.get("memory_mb")
+        if memory_pct is not None:
+            memory_text = f"{memory_pct:.1f}%"
+        elif memory_mb is not None:
+            memory_text = f"{memory_mb} MB"
+        else:
+            memory_text = None
+        return {
+            "name": node.get("name") or node["server_id"],
+            "server_id": node["server_id"],
+            "version": version,
+            "online": node.get("online", 0),
+            "capacity": node.get("capacity"),
+            "reachable": bool(node.get("reachable", True)),
+            "icon": icon,
+            "tps": f"{node['tps']:.2f}" if "tps" in node else None,
+            "tps_raw": node.get("tps"),
+            "mspt": f"{node['mspt']:.2f}" if "mspt" in node else None,
+            "memory": memory_text,
+            "uptime": self.format_uptime(node["uptime_seconds"])
+            if "uptime_seconds" in node
+            else None,
+        }
+
+    @staticmethod
+    def _format_node_line(node: dict) -> tuple[str, str]:
+        parts = [
+            f"{node['online']}/{node['capacity']} 人"
+            if node["capacity"] is not None
+            else f"{node['online']} 人"
+        ]
+        if node["tps"] is not None:
+            parts.append(f"TPS {node['tps']}")
+        if node["mspt"] is not None:
+            parts.append(f"MSPT {node['mspt']}ms")
+        if node["memory"] is not None:
+            parts.append(f"内存 {node['memory']}")
+        if node["uptime"] is not None:
+            parts.append(f"已运行 {node['uptime']}")
+        return node["name"], " · ".join(parts)
+
     @mc.command("status")
     async def status(self, event: AstrMessageEvent, target: str = ""):
         try:
+            assets = self.uses_cards(event)
+            request = {"include_assets": True} if assets else None
+            entries = self.visible(event)
+            if not target and len(entries) > 1:
+                connected = [
+                    entry
+                    for entry in entries
+                    if isinstance(self.links.get(entry.endpoint.id), NativeLink)
+                    or self.links[entry.endpoint.id].ready.is_set()
+                ]
+                if not connected:
+                    raise LinkError("offline", "当前没有已连接的服务器")
+                results = await asyncio.gather(
+                    *(
+                        self.query(entry, "", "server.status", request)
+                        for entry in connected
+                    ),
+                    return_exceptions=True,
+                )
+                nodes: list[dict] = []
+                offline_servers: list[str] = []
+                total_online = 0
+                total_capacity = 0
+                has_capacity = False
+                hero_icon = None
+                for entry, item in zip(connected, results, strict=True):
+                    if isinstance(item, Exception):
+                        offline_servers.append(entry.endpoint.id)
+                        continue
+                    item_icon = server_icon(item.get("icon")) if assets else None
+                    if hero_icon is None and item_icon is not None:
+                        hero_icon = item_icon
+                    total_online += item.get("online", 0)
+                    if item.get("capacity") is not None:
+                        total_capacity += item["capacity"]
+                        has_capacity = True
+                    sub_servers = item.get("servers", [])
+                    if sub_servers:
+                        for sub in sub_servers:
+                            parsed = self._status_node(
+                                sub, fallback_icon=item_icon, include_assets=assets
+                            )
+                            if parsed["reachable"]:
+                                nodes.append(parsed)
+                            else:
+                                offline_servers.append(parsed["server_id"])
+                    else:
+                        nodes.append(
+                            self._status_node(
+                                {**item, "server_id": entry.endpoint.id},
+                                fallback_icon=item_icon,
+                                include_assets=assets,
+                            )
+                        )
+                if not nodes:
+                    raise LinkError("offline", "当前没有已连接的服务器")
+                card = {
+                    "layout": "status",
+                    "title": "服务器总览",
+                    "version": f"已连接 {len(nodes)} 台服务器",
+                    "online": total_online,
+                    "capacity": total_capacity if has_capacity else None,
+                    "metrics": [],
+                    "icon": hero_icon,
+                    "availability": "",
+                    "motd": "",
+                    "servers": nodes,
+                    "offline_servers": offline_servers,
+                    "proxy_count": False,
+                }
+                rows = [
+                    (
+                        "在线",
+                        f"{total_online} / {total_capacity}"
+                        if has_capacity
+                        else str(total_online),
+                    ),
+                    *(self._format_node_line(node) for node in nodes),
+                ]
+                if offline_servers:
+                    rows.append(("未连接", "、".join(offline_servers)))
+                yield await self.display(event, card, rows)
+                return
+
             entry, backend = await self.select(event, target, ("status", ""))
-            assets = {"include_assets": True} if self.uses_cards(event) else None
-            data = await self.query(entry, backend, "server.status", assets)
+            data = await self.query(entry, backend, "server.status", request)
             version = f"{data['platform']} {data.get('minecraft', '')}".strip()
             availability = (
                 ("可达" if data["reachable"] else "探测不可达")
@@ -721,9 +904,12 @@ class MinecraftAdapter(Star):
                 availability = f"{availability} · 后端适配器不可用".strip(" ·")
             capacity = data.get("capacity")
             memory = data.get("memory_percent")
-            memory_value, memory_unit = (
-                (f"{memory:.1f}", "%") if memory is not None else ("—", "")
-            )
+            memory_mb = data.get("memory_mb")
+            if memory is not None:
+                memory_value = f"{memory:.1f}"
+                memory_unit = f"% ({memory_mb} MB)" if memory_mb is not None else "%"
+            else:
+                memory_value, memory_unit = ("—", "")
             metrics = []
             text_metrics = []
             if "uptime_seconds" in data:
@@ -751,13 +937,17 @@ class MinecraftAdapter(Star):
                 mspt = f"{data['mspt']:.2f}"
                 metrics.insert(0, ("speed", "MSPT", mspt, "ms"))
                 text_metrics.insert(0, ("MSPT", f"{mspt} ms"))
-            children = [
-                (
-                    node["server_id"],
-                    f"{node['online']} 人 · {'可达' if node['reachable'] else '探测不可达'}",
+            main_icon = server_icon(data.get("icon")) if assets else None
+            connected_children = []
+            offline_children = []
+            for node in data.get("servers", []):
+                parsed = self._status_node(
+                    node, fallback_icon=main_icon, include_assets=assets
                 )
-                for node in data.get("servers", [])
-            ]
+                if parsed["reachable"]:
+                    connected_children.append(parsed)
+                else:
+                    offline_children.append(parsed["server_id"])
             card = {
                 "layout": "status",
                 "title": data["name"],
@@ -765,10 +955,11 @@ class MinecraftAdapter(Star):
                 "online": data["online"],
                 "capacity": capacity,
                 "metrics": metrics,
-                "icon": server_icon(data.get("icon")) if assets else None,
+                "icon": main_icon,
                 "availability": availability,
                 "motd": data.get("motd", ""),
-                "servers": children,
+                "servers": connected_children,
+                "offline_servers": offline_children,
                 "proxy_count": bool(backend) and data.get("source") != "adapter",
             }
             count = (
@@ -790,7 +981,9 @@ class MinecraftAdapter(Star):
             if data.get("reported_online") is not None and capacity is not None:
                 rows.append(("子服报告", f"{data['reported_online']} / {capacity}"))
                 card["reported_players"] = f"{data['reported_online']} / {capacity}"
-            rows.extend(children)
+            rows.extend(self._format_node_line(node) for node in connected_children)
+            if offline_children:
+                rows.append(("未连接", "、".join(offline_children)))
             yield await self.display(event, card, rows)
         except LinkError as error:
             yield event.plain_result(str(error))
@@ -824,6 +1017,15 @@ class MinecraftAdapter(Star):
                 for player, avatar in zip(players, avatars, strict=True)
             ]
             remaining = max(0, data["total"] - len(roster))
+            grouped_map: dict[str, list[dict]] = {}
+            if not backend and any(item["server"] for item in roster):
+                for item in roster:
+                    key = item["server"] or "未分配"
+                    grouped_map.setdefault(key, []).append(item)
+            groups = [
+                {"server": name, "players": members}
+                for name, members in sorted(grouped_map.items())
+            ]
             card = {
                 "layout": "roster",
                 "title": f"{entry.endpoint.id}/{backend}"
@@ -831,19 +1033,32 @@ class MinecraftAdapter(Star):
                 else entry.endpoint.id,
                 "online": data["total"],
                 "players": roster,
+                "groups": groups,
                 "remaining": remaining,
             }
-            names = []
-            for player in roster:
-                metadata = " · ".join(
-                    part for part in (player["server"], player["ping"]) if part
-                )
-                names.append(
-                    f"{player['name']}（{metadata}）" if metadata else player["name"]
-                )
-            if remaining:
-                names.append(f"另有 {remaining} 人")
-            rows = [("在线", str(data["total"])), ("玩家", "、".join(names) or "暂无")]
+            rows = [("在线", str(data["total"]))]
+            if groups:
+                for group in groups:
+                    members = [
+                        f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
+                        for p in group["players"]
+                    ]
+                    rows.append(
+                        (
+                            f"{group['server']}（{len(group['players'])} 人）",
+                            "、".join(members),
+                        )
+                    )
+                if remaining:
+                    rows.append(("其他", f"另有 {remaining} 人"))
+            else:
+                names = [
+                    f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
+                    for p in roster
+                ]
+                if remaining:
+                    names.append(f"另有 {remaining} 人")
+                rows.append(("玩家", "、".join(names) or "暂无"))
             yield await self.display(event, card, rows)
         except LinkError as error:
             yield event.plain_result(str(error))
@@ -863,8 +1078,27 @@ class MinecraftAdapter(Star):
                 request["include_assets"] = True
             data = await self.query(entry, backend, "player.detail", request)
             coordinates = [f"{value:.1f}" for value in data.get("position", [])]
-            health = str(data["health"]) if "health" in data else None
+            health_raw = data.get("health")
+            health = (
+                f"{health_raw:.1f}" if isinstance(health_raw, (int, float)) else None
+            )
+            max_health = data.get("max_health")
+            food_level = data.get("food_level")
+            level = data.get("level")
+            exp_raw = data.get("exp")
+            exp_percent = (
+                round(exp_raw * 100) if isinstance(exp_raw, (int, float)) else None
+            )
+            play_time = (
+                self.format_uptime(int(data["play_time_seconds"]))
+                if "play_time_seconds" in data
+                else None
+            )
+            first_played = self.format_timestamp(data.get("first_played"))
+            last_seen = self.format_timestamp(data.get("last_seen"))
             mode = data.get("game_mode")
+            offline = bool(data.get("offline"))
+            is_op = bool(data.get("is_op"))
             server = entry.endpoint.id
             if data.get("server"):
                 server += f"/{data['server']}"
@@ -873,23 +1107,53 @@ class MinecraftAdapter(Star):
             )
             card = {
                 "layout": "player",
-                "title": data["name"] + ("（离线）" if data.get("offline") else ""),
+                "title": data["name"],
+                "offline": offline,
+                "is_op": is_op,
+                "uuid": data.get("uuid"),
                 "server": server,
                 "world": data.get("world"),
+                "biome": data.get("biome"),
                 "mode": mode,
                 "health": health,
+                "health_raw": health_raw,
+                "max_health": max_health,
+                "food_level": food_level,
+                "level": level,
+                "exp_percent": exp_percent,
+                "play_time": play_time,
+                "first_played": first_played,
+                "last_seen": last_seen,
                 "ping": str(data["ping"]) if "ping" in data else None,
                 "coordinates": coordinates,
                 "avatar": avatar,
             }
+            health_text = (
+                f"{health} / {max_health:.1f}"
+                if health is not None and isinstance(max_health, (int, float))
+                else health
+            )
+            level_text = (
+                f"Lv.{level} ({exp_percent}%)"
+                if level is not None and exp_percent is not None
+                else (f"Lv.{level}" if level is not None else None)
+            )
             rows = [
+                ("状态", "离线" if offline else "在线"),
                 ("服务器", server),
+                ("UUID", data.get("uuid")),
+                ("OP 权限", "是" if is_op else None),
                 ("世界", card["world"]),
+                ("生物群系", card["biome"]),
                 ("模式", mode),
-                ("生命值", health),
+                ("生命值", health_text),
+                ("饥饿值", f"{food_level} / 20" if food_level is not None else None),
+                ("经验等级", level_text),
                 ("延迟", f"{data['ping']} ms" if "ping" in data else None),
+                ("累计游玩", play_time),
                 ("坐标", " / ".join(coordinates) or None),
-                ("最后在线（UTC）", data.get("last_seen")),
+                ("首次加入（UTC）", first_played),
+                ("最后在线（UTC）", last_seen),
             ]
             rows = [(label, value) for label, value in rows if value is not None]
             yield await self.display(event, card, rows)
@@ -933,137 +1197,6 @@ class MinecraftAdapter(Star):
         except LinkError as error:
             yield event.plain_result(str(error))
 
-    @mc.command("actions")
-    async def list_actions(self, event: AstrMessageEvent, target: str = ""):
-        try:
-            entry, backend = await self.select(event, target, ("list_actions", ""))
-            actions = (
-                entry.custom_commands.values() if self.can_command(event, entry) else []
-            )
-            if not actions:
-                yield event.plain_result("当前账号在这里没有可用的预设动作。")
-                return
-            lines = []
-            for action in actions:
-                args = " ".join(f"{name}=<{name}>" for name in action.parameters)
-                lines.append(
-                    f"/mc action @{entry.endpoint.id}{'/' + backend if backend else ''} {action.id} {args}".rstrip()
-                )
-                if action.trigger:
-                    lines.append(f"快捷用法：{action.trigger}")
-                if action.description:
-                    lines.append(action.description)
-                if action.needs_binding:
-                    lines.append("需要已验证的游戏账号")
-                for name, parameter in action.parameters.items():
-                    detail = {
-                        "choice": " / ".join(parameter.choices),
-                        "integer": f"{parameter.minimum}～{parameter.maximum} 的整数",
-                        "player": "在线玩家名称",
-                        "token": "单个参数",
-                    }[parameter.kind]
-                    lines.append(
-                        f"  {name} · {detail}"
-                        + (
-                            f" · {parameter.description}"
-                            if parameter.description
-                            else ""
-                        )
-                    )
-            yield event.plain_result("\n".join(lines))
-        except LinkError as error:
-            yield event.plain_result(str(error))
-
-    @mc.command("action")
-    async def action(self, event: AstrMessageEvent, arguments=GreedyStr):
-        try:
-            target, remainder = self.split_target(arguments)
-            action_id, _, fields = remainder.partition(" ")
-            if not action_id:
-                raise LinkError(
-                    "bad_request", "用法：/mc action [@服务器] <动作 ID> [参数=值 ...]"
-                )
-            entry, backend = await self.select(event, target, ("action", remainder))
-            action = entry.custom_commands.get(action_id) or entry.custom_commands.get(
-                action_id.casefold()
-            )
-            if action is None:
-                raise LinkError("unknown_action", "未找到该自定义指令。")
-            parameters = {}
-            for field in fields.split():
-                name, separator, value = field.partition("=")
-                if not separator or not value or name in parameters:
-                    raise LinkError(
-                        "invalid_parameters", "请使用 参数=值，且每个参数只填写一次。"
-                    )
-                parameters[name] = value
-            result = await self.run_action(
-                event, entry, action, backend, parameters=parameters
-            )
-            yield event.plain_result(self.command_result(result))
-        except LinkError as error:
-            yield event.plain_result(str(error))
-
-    @mc.command("bind")
-    async def bind(self, event: AstrMessageEvent, arguments=GreedyStr):
-        try:
-            if event.get_platform_name() == "minecraft":
-                raise LinkError("wrong_platform", "请在要绑定的外部会话中发起验证")
-            target, name = self.split_target(arguments)
-            if not name:
-                raise LinkError("bad_request", "用法：/mc bind [@服务器] <在线玩家>")
-            entry, backend = await self.select(event, target, ("bind", name))
-            if isinstance(entry.endpoint, NativeEndpoint):
-                raise LinkError("unsupported", "游戏账号绑定需要服务端适配器")
-            endpoint = entry.endpoint.id
-            player = await self.query(
-                entry, backend, "player.detail", {"player": name, "online_only": True}
-            )
-            now = monotonic()
-            key = (
-                endpoint,
-                player["uuid"],
-                event.unified_msg_origin,
-                event.get_sender_id(),
-            )
-            self.pending_bindings = {
-                code: pending
-                for code, pending in self.pending_bindings.items()
-                if pending[0] > now and pending[1:] != key
-            }
-            if len(self.pending_bindings) >= 256:
-                raise LinkError("busy", "验证请求过多，请稍后再试")
-            code = base64.b32encode(secrets.token_bytes(5)).decode("ascii")
-            self.pending_bindings[code] = (
-                now + 300,
-                endpoint,
-                player["uuid"],
-                event.unified_msg_origin,
-                event.get_sender_id(),
-            )
-            yield event.plain_result(
-                f"请让 {player['name']} 在 {endpoint} 内执行 /astrbot bind {code}。验证码 5 分钟内有效。"
-            )
-        except LinkError as error:
-            yield event.plain_result(str(error))
-
-    @mc.command("unbind")
-    async def unbind(self, event: AstrMessageEvent, target: str = ""):
-        try:
-            entry, _ = await self.select(event, target, ("unbind", ""))
-            key = self.binding_key(
-                entry.endpoint.id, event.unified_msg_origin, event.get_sender_id()
-            )
-            if key not in self.bindings:
-                yield event.plain_result("当前账号还没有游戏绑定。")
-                return
-            self.write_bindings(
-                {name: value for name, value in self.bindings.items() if name != key}
-            )
-            yield event.plain_result("已解除游戏账号绑定。")
-        except LinkError as error:
-            yield event.plain_result(str(error))
-
     async def query_tool(
         self,
         event: AstrMessageEvent,
@@ -1092,7 +1225,9 @@ class MinecraftAdapter(Star):
             if entry.endpoint.role == "velocity":
                 if game:
                     _, current = await self.select(event, "")
-                    backends = [current] if current else []
+                    backends = (
+                        [current] if current else await self.proxy_backends(entry)
+                    )
                 else:
                     backends = await self.proxy_backends(entry)
             return {

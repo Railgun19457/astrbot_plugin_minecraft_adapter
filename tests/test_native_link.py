@@ -1,8 +1,8 @@
 import asyncio
 
 import pytest
-from astrbot_plugin_minecraft_adapter.link import LinkError
-from astrbot_plugin_minecraft_adapter.native_link import (
+from astrbot_plugin_minecraft_adapter.core.link import LinkError
+from astrbot_plugin_minecraft_adapter.core.native_link import (
     NativeEndpoint,
     NativeLink,
     _packet,

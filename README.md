@@ -1,52 +1,119 @@
 # AstrBot Minecraft 适配器
 
-用于连接 Minecraft 服务器的 AstrBot 插件。
+连接 Minecraft 服务器与 AstrBot 的官方适配插件（v3），支持 **Paper / Folia / Fabric 独立服**、**Velocity 群组服**以及免装插件的**原生直连（Ping / Query / RCON）**。
 
-`v3_2` 需要 AstrBot 4.30.0-beta.1 或以上版本，可接入 Paper、Folia、Fabric 独立服和 Velocity 群组服。
+![:name](https://count.getloli.com/@astrbot_plugin_minecraft_adapter?name=astrbot_plugin_minecraft_adapter&theme=minecraft&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 
-1. 在插件配置的 **MC 服务器列表** 中选择 **独立服（Paper / Folia / Fabric）**、**Velocity 群组服**或**原生直连**模板。前两种填写服务端的 `server_id`、WebSocket 地址，以及 `/astrbot pair create astrbot <client_id>` 返回的配对 ID 和配对码。同机可使用默认地址 `ws://127.0.0.1:8765/astrbot`，跨机器使用 `wss://`。
-2. 将群聊或私聊会话的 UMO 添加到 `message.target_sessions`，例如 `onebot:GroupMessage:123456`。可用 `/mc help` 查看当前会话可用指令。完成首次配对后，插件会清理配置里的配对字段。
-3. 如需游戏内 AI，在 AstrBot 的消息平台设置中新增并启用一个 Minecraft 平台，再为其会话配置可用的模型。服务器连接配置仍由插件内的模板管理。
+## 核心特性
 
-适配器接入时，游戏内和外部会话均可用 `*消息` 转发。查询支持 `/mc status`、`/mc list` 和 `/mc player <玩家>`。配置根级的 `text2image` 对全部服务器生效，默认使用 Typst 卡片。关闭、渲染失败或在游戏内查询时使用纯文本。会话配置多台服务器时，可在子命令后加入 `@服务器ID` 选择目标。
+- **跨平台双向互通**：支持群聊与 MC 公屏双向转发（默认 `*` 前缀）、进退服与 Velocity 换服通知，消息送达后可自动给原消息贴表情回应。
+- **Typst 查询卡片**：`/mc status`（汇总多服状态、真实 `server-icon.png` 图标、TPS/MSPT、内存、运行时间）、`/mc list`（按子服分组、玩家皮肤头像与延迟）、`/mc player`（在线/离线状态、OP 徽章、生命/饥饿/经验进度条、世界/生物群系/坐标/游玩时长等）。关闭 `text2image` 或在游戏内查询时自动回退纯文本。
+- **游戏内 AI 聊天**：内建 `minecraft` 消息平台适配器。公屏聊天全量接入 AstrBot 群聊会话（像 OneBot 群聊一样支持 MC 侧触发词与 AstrBot 触发词，AI 可感知公屏上下文）；游戏内 `/ai <消息>` 走独立私聊会话。
+- **受控远程指令与分服权限**：支持普通指令名单、管理员指令名单与 LLM 模型工具指令名单，三者均支持 `@服务器:指令` / `@代理/子服:指令` 精细分服授权。
+- **自定义快捷指令**：把群聊里的简短消息直接映射为预设 MC 指令，支持写死默认目标服、目标服作为参数，以及缺目标服时弹出 60 秒编号选择。
+- **原生直连与安全协议**：适配器模式采用 Ed25519 + X25519 + AES-256-GCM 加密通道；也支持对未装插件的纯净服通过 Ping / UDP Query / RCON 接入。
 
-Velocity 会从代理自动读取子服。用 `/mc status @network` 查询代理与子服，用 `/mc list @network/lobby` 查询指定子服。子服 ID 在绑定的入口中唯一时可简写为 `@lobby`。有多个候选时可在 60 秒内回复编号。群聊转发会送到该代理上当前连接着子服的玩家。执行代理指令时用代理 ID，执行子服指令时用 `/mc cmd @network/lobby <指令>`，且服务端需要接入子服适配器或为该子服配置 RCON。
+## 环境要求
 
-`message.forward_chat_format` 控制游戏发到平台的格式，可用 `{player}`（玩家名）、`{player_id}` / `{uuid}`（UUID）、`{server}`（服务器或入口/子服）、`{server_id}`、`{backend}` 和 `{message}`。平台消息被至少一名在线玩家收到时，`message.mark_option=emoji` 给原消息贴表情。设为 `none` 时关闭提醒。
+- **AstrBot**：`>= 4.30.0-beta.1`
+- **Python 依赖**（见 `requirements.txt`）：`aiohttp>=3.11`、`cryptography>=44.0.3`、`mcstatus>=15.0,<16`、`Pillow`、`typst>=0.13`
+- **服务端插件**（使用适配器模式时）：[AstrBotAdapter v3.0.0+](https://github.com/Railgun19457/AstrBotAdapter)
 
-从 AstrBot 的插件列表启停整个插件。模板内的「启用此服务器」只控制对应的服务器连接。
+## 快速开始
 
-状态卡使用服务端加载的 `server-icon.png`。名单和详情使用在线玩家档案的皮肤头像，AstrBot 从 Minecraft 官方纹理服务获取皮肤。图标或皮肤缺失时使用通用占位图标。
-状态的内存百分比以 JVM 最大堆内存为基准，运行时间精确到分钟。在线名单显示服务端记录的玩家延迟。
+### 1. 连接服务器（适配器模式）
 
-`/mc bind <在线玩家>` 生成短期验证码，由该玩家在游戏里用 `/astrbot bind <验证码>` 确认。`/mc unbind` 解除绑定。
+1. 在服务端安装并启动 [AstrBotAdapter](https://github.com/Railgun19457/AstrBotAdapter)，在 MC 控制台运行：
+   ```text
+   astrbot pair create astrbot astrbot-main
+   ```
+   （`astrbot-main` 需与插件配置中的 `client_id` 一致。）
+2. 打开 AstrBot 插件配置，在 **MC 服务器列表** 中新增 **独立服（Paper / Folia / Fabric）** 或 **Velocity 群组服** 模板：
+   - 填写与服务端一致的 `server_id`、WebSocket 地址（默认 `ws://127.0.0.1:8765/astrbot`，支持 `ws://` 与 `wss://`）以及配对 ID 与配对码。
+   - 在 `message.target_sessions` 中填入要绑定的群聊/私聊 UMO（如 `onebot:GroupMessage:123456`）。
+3. 保存后插件将自动完成配对并清理配置中的一次性配对字段。可在绑定会话发送 `/mc help` 检查可用指令。
 
-`/mc player @服务器 <玩家>` 可查询服务端保存的离线快照。代理下查询离线玩家时指定子服。管理员可用 `/mc logs @服务器 [行数] [关键词]` 查看近期日志，默认 20 行，最多 100 行。目标服务端需启用日志查询。
+### 2. 启用游戏内 AI 聊天
 
-### 原生直连
+1. 确保服务器条目中开启了 `enable_ai_chat`（默认开启）。
+2. 在 AstrBot 的 **消息平台管理** 中新增并启用一个 **Minecraft** 平台（`type: minecraft`），为其配置对话模型。
+3. 玩家在游戏公屏发言会同步进入 AstrBot 群聊会话（使用服务端配置的 `ai.group_triggers` 默认 `@`，或直接说 AstrBot 唤醒词均可触发）；使用 `/ai <问题>` 可发起独立私聊。
 
-在模板里填写 Java 服务器主机和游戏端口。游戏端口 Ping 可读到版本、MOTD、人数、容量和服务器图标。开启服务端 `enable-query=true` 后，在模板填写相同的 `query.port`，即可获取在线名字名单。名单依次使用 UDP Query、RCON 的 `list` 回显或 Ping 提供的玩家样本。Query 和 RCON 端口均可填 `0` 关闭。
+### 3. 原生直连模式（无需服务端插件）
 
-使用远程指令时，在 `server.properties` 开启 `enable-rcon=true`，填好 `rcon.port` 与 `rcon.password` 并重启游戏服。在模板填写相同的端口和密码，绑定 WebChat 或其他会话 UMO，在该条目的「远程指令」开启手动执行并配置名单。模型工具继续使用根级的独立名单。RCON 返回控制台文本，通过私网或环回地址连接。
+在 **MC 服务器列表** 中选择 **原生直连（Ping / Query / RCON）** 模板：
 
-开启「转发平台消息到游戏」后，绑定会话发送 `*消息` 会通过 RCON 的 `tellraw` 发给在线玩家。进退服通知可选，每约 20 秒用 Query 或 RCON 轮询完整名单。游戏内聊天上报、游戏内 AI、账号验证、使用 `{sender}` 的快捷指令和服务端日志依赖适配器接入。
+- 仅填主机和游戏端口（TCP）即可查询版本、MOTD、人数与服务器图标。
+- 在服务端 `server.properties` 开启 `enable-query=true` 并填写相同 `query_port`（UDP），可获取在线玩家名单。
+- 开启 `enable-rcon=true` 并填写 `rcon_port` 与 `rcon_password`（建议仅在私网或环回地址使用），可启用远程指令、模型指令与群聊转游戏（通过 `tellraw`）；进退服通知会每约 20 秒轮询一次名单。
+- 游戏内公屏上报、游戏内 AI 与服务端日志查询需使用适配器模式。
 
-### 远程指令与模型工具
+## 常用指令与交互
 
-远程指令默认关闭，模型工具默认不注册。指令执行限于当前会话绑定的服务器，并经过服务端白名单检查。
+| 指令 / 消息 | 说明 |
+| --- | --- |
+| `/mc help` | 查看当前会话绑定的服务器、可用指令及已配置的自定义快捷指令 |
+| `/mc status [@服务器]` | 查看服务器状态卡片（Velocity 下汇总代理与全部子服的图标、TPS、MSPT、内存等） |
+| `/mc list [@服务器]` | 查看在线玩家卡片（Velocity 下按子服分组显示头像与延迟） |
+| `/mc player [@服务器] <玩家>` | 查看在线玩家详情或服务端保存的离线快照（Velocity 查询离线玩家需指定子服） |
+| `/mc cmd [@服务器] <指令>` | 在控制台执行指令（需开启 `cmd.enabled` 并通过名单检查） |
+| `/mc logs [@服务器] [行数] [关键词]` | 管理员查看服务端近期日志（1–100 行，默认 20 行；需服务端开启 `features.log_query`） |
+| `*消息` | 将平台消息转发至绑定游戏服（前缀由 `message.auto_forward_prefix` 控制） |
 
-- **普通指令** 开启该服务器的 `cmd.enabled` 后，绑定会话的成员可用 `/mc cmd @survival <指令>` 执行通过 `cmd.cmd_white_black_list` 和 `cmd.cmd_list` 的指令。名单填写第一段指令名，例如 `list`、`time`。白名单空列表放行零条指令，黑名单空列表采用服务端白名单。
-- **自定义指令** 在 `cmd.custom_commands` 点「添加更多」逐条添加，或用「批量导入」按行粘贴。每项填写一条 `触发词 <&name&><<>>服务端指令`。成员可直接在绑定会话发送快捷词和参数。可用 `@服务器 快捷词 参数` 或 `@入口/子服 快捷词 参数` 指定目标。右侧可用 `<&name&>` 或 `{name}` 引用参数，也可嵌在物品组件内。`{sender}` 引用已绑定的游戏账号。
-- **管理指令** 在 `cmd.admin_commands` 配置。AstrBot 管理员自动获得权限，也可用 `cmd.admin_umos` 授权额外会话。填写群聊 UMO 会授权该群的所有成员。管理名单优先于普通名单。
-- **模型工具** 在根级 `llm_tools.enabled_tools` 选择注册项。模型指令在当前会话可访问的服务器上，按 `llm_tools.cmd_white_black_list` 和 `llm_tools.cmd_list` 执行，并经过服务端白名单。AstrBot 管理员身份与管理员 UMO 用于手动管理指令。
+- **多服与子服定位**：支持 `@代理ID`（如 `@Velocity`）、`@代理/子服`（如 `@Velocity/survival`），当子服名在当前会话绑定的入口中唯一时可简写为 `@survival`。若存在多个候选目标，插件会弹出 **60 秒编号菜单**，直接回复数字即可执行。
+- **游戏聊天转发格式**：`message.forward_chat_format` 支持 `{player}`、`{player_id}` / `{uuid}`、`{server}`（独立服 ID 或 `代理/子服`）、`{server_id}`、`{backend}`、`{message}`。
+- **转发提醒**：`message.mark_option` 设为 `emoji` 时，消息被至少一名在线玩家收到后会给原消息贴表情（需平台支持）；设为 `none` 关闭。
 
-例如可添加下面两条，分别通过 `时间 daytime` 和 `head Steve` 触发。服务端白名单需开放 `time` 和 `give`，`head Steve` 还需要成员绑定游戏账号。用 `/mc actions @survival` 查看可用指令。
+## 远程指令、分服权限与模型工具
+
+远程指令默认关闭，模型工具默认不注册。所有指令均限于当前会话可访问的服务器，且最终仍须经过服务端自身的白名单检查。
+
+- **普通指令**：开启条目内的 `cmd.enabled` 后，绑定会话成员可通过 `/mc cmd` 执行符合 `cmd.cmd_white_black_list`（白/黑名单）与 `cmd.cmd_list` 策略的指令。白名单为空表示禁止全部指令；黑名单为空表示交由服务端白名单决定。
+- **管理指令**：在 `cmd.admin_commands` 配置，优先级高于普通名单。AstrBot 管理员自动拥有权限，也可在 `cmd.admin_umos` 额外授权指定私聊或群聊 UMO（填群聊 UMO 将授权该群所有成员）。
+- **模型工具**：在根级 `llm_tools.enabled_tools` 勾选需要暴露给 LLM 的工具（`targets` / `status` / `player` / `command`）。模型执行指令独立遵循 `llm_tools.cmd_white_black_list` 与 `llm_tools.cmd_list`，不会借用触发玩家的管理员身份。
+
+### 指令名单的分服限定格式
+
+上述三个名单（`cmd.cmd_list`、`cmd.admin_commands`、`llm_tools.cmd_list`）均支持用 `@` 前缀按目标服务器精细授权（使用 `@` 以区别于 Minecraft 原生 `minecraft:time` 命名空间）：
+
+| 写法 | 生效范围 |
+| --- | --- |
+| `list`、`minecraft:time` | 不加目标前缀，对所有服务器及全部子服生效 |
+| `@survival:tp` | 仅对 `survival` 生效（独立服 `survival` 或 Velocity 下的 `survival` 子服） |
+| `@Velocity/survival:give` | 仅对 `Velocity` 代理下的 `survival` 子服生效 |
+| `@Velocity:glist` | 仅对 `Velocity` 代理本身生效，不包含其下子服 |
+
+> 同样支持空格分隔写法（如 `@survival tp`），文档与配置推荐统一使用 `@服务器:指令`。
+
+### 自定义指令（快捷指令）
+
+自定义指令可将群聊中的简短消息直接映射为预设 MC 控制台指令（无需 `/mc cmd` 前缀，也无需在 `cmd_list` 中开放整个高危指令）。在 `cmd.custom_commands` 中逐条添加或批量导入，每条格式如下：
 
 ```text
-时间 <&kind&><<>>time query {kind}
-head <&player&><<>>give {sender} minecraft:player_head[minecraft:profile='<&player&>'] 1
+触发词 [参数...]<<>>[@目标服务器] 服务端指令
 ```
 
-[Minecraft 服务端插件](https://github.com/Railgun19457/AstrBotAdapter) · [Forge 相关项目](https://github.com/OMSociety/AstrBotAdapter_Forge)
+- **参数声明与引用**：左侧用 `<&参数名&>` 或 `{参数名}` 声明参数（空格分隔，最多 8 个），右侧用 `<&参数名&>` 或 `{参数名}` 引用，支持嵌在物品 NBT/组件内。
+- **写死默认目标服**：在 `<<>>` 右侧开头写 `@子服`、`@代理/子服` 或 `@代理`（如 `@survival`、`@Velocity`）。群聊直接发触发词时自动发往默认目标，也可用 `@creative 触发词 ...` 或 `@Velocity/creative 触发词 ...` 临时覆盖。
+- **目标服作为参数**：在右侧开头写 `@<&server&>` 或 `@{server}`，发消息时把子服名当作参数传入。
+- **不写目标服**：独立服直接执行；Velocity 群组服或多服命中同一触发词时，自动弹出 60 秒编号选择菜单，回复编号后在对应目标执行。
 
-[更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)
+示例（服务端白名单需开放对应指令，可用 `/mc help` 查看已生效的快捷指令）：
+
+```text
+时间 <&kind&><<>>@survival time query {kind}
+head <&target&> <&player&><<>>@survival give <&target&> minecraft:player_head[minecraft:profile='<&player&>'] 1
+tp <&server&> <&target&> <&x&> <&y&> <&z&><<>>@<&server&> tp <&target&> <&x&> <&y&> <&z&>
+tp <&target&> <&x&> <&y&> <&z&><<>>tp <&target&> <&x&> <&y&> <&z&>
+```
+
+- 发 `head Alex Steve` 直接在 `survival` 执行；发 `@creative head Alex Steve` 临时改在 `creative` 执行。
+- 发 `tp survival Alex 0 100 0` 按参数路由到 `survival`。
+- 使用最后一条不带 `@目标服` 的 `tp` 时，发 `tp Alex 0 100 0` 会自动列出 Velocity 下的子服编号供选择。
+
+## 协议与相关项目
+
+- [Minecraft 服务端插件（`AstrBotAdapter`）](https://github.com/Railgun19457/AstrBotAdapter)
+- [v3 通信协议规范（`doc/protocol.md`）](https://github.com/Railgun19457/AstrBotAdapter/blob/main/doc/protocol.md)
+- [Forge 适配项目（`AstrBotAdapter_Forge`）](https://github.com/OMSociety/AstrBotAdapter_Forge)
+- [更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)

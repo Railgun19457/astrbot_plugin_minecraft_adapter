@@ -12,10 +12,15 @@ from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Image
 from astrbot.core.platform.manager import PlatformManager
 from astrbot.core.utils.metrics import Metric
-from astrbot_plugin_minecraft_adapter import main, mc_platform
-from astrbot_plugin_minecraft_adapter.cards import AvatarCache, _card_png, server_icon
-from astrbot_plugin_minecraft_adapter.link import LinkError
-from astrbot_plugin_minecraft_adapter.server_config import ServerEntry
+from astrbot_plugin_minecraft_adapter import main
+from astrbot_plugin_minecraft_adapter.core import platform as mc_platform
+from astrbot_plugin_minecraft_adapter.core.cards import (
+    AvatarCache,
+    _card_png,
+    server_icon,
+)
+from astrbot_plugin_minecraft_adapter.core.config import ServerEntry
+from astrbot_plugin_minecraft_adapter.core.link import LinkError
 from PIL import Image as PixelImage
 
 
@@ -36,7 +41,7 @@ def test_platform_lifecycle_and_message_sessions(monkeypatch):
         try:
             await manager.load_platform(platform_config)
             platform = manager.get_insts()[0]
-            platform.publish("survival", data, ai=True)
+            platform.publish("survival", data, private=True, wake=True)
             private = queue.get_nowait()
             assert private.is_at_or_wake_command
             await private.send(MessageChain().message("hello"))
@@ -46,10 +51,10 @@ def test_platform_lifecycle_and_message_sessions(monkeypatch):
             platform = manager.get_insts()[0]
             assert type(platform) is mc_platform.MinecraftPlatform
             assert len(manager.get_insts()) == 1
-            for endpoint, ai in (("creative", True), ("survival", False)):
-                platform.publish(endpoint, {**data, "public": True}, ai=ai)
+            for endpoint, wake in (("creative", True), ("survival", False)):
+                platform.publish(endpoint, data, private=False, wake=wake)
                 event = queue.get_nowait()
-                assert event.is_at_or_wake_command == ai
+                assert event.is_at_or_wake_command == wake
                 assert event.session_id == f"{endpoint}/"
                 await platform.send_by_session(
                     event.session, MessageChain().message(endpoint)
@@ -360,8 +365,12 @@ def test_velocity_scope_preserves_child_and_separates_game_sessions():
             return {"total": 0, "players": []}
 
         request = AsyncMock(side_effect=lookup)
-        plugin.links["network"] = SimpleNamespace(request=request)
-        plugin.links["second"] = SimpleNamespace(request=AsyncMock(side_effect=lookup))
+        ready = asyncio.Event()
+        ready.set()
+        plugin.links["network"] = SimpleNamespace(request=request, ready=ready)
+        plugin.links["second"] = SimpleNamespace(
+            request=AsyncMock(side_effect=lookup), ready=ready
+        )
         event = SimpleNamespace(
             get_platform_name=lambda: "aiocqhttp", unified_msg_origin=session
         )
@@ -380,17 +389,33 @@ def test_velocity_scope_preserves_child_and_separates_game_sessions():
         queue = asyncio.Queue()
         platform = mc_platform.MinecraftPlatform({"id": "minecraft"}, {}, queue)
         data = {"name": "Alex", "uuid": "u", "text": "hello"}
-        platform.publish("network/lobby", data, ai=True)
+        platform.publish("network", data, private=True, wake=True)
         game = queue.get_nowait()
-        assert game.session_id == "network/lobby/u"
-        assert await plugin.select(game, "") == (plugin.entries["network"], "lobby")
-        with pytest.raises(LinkError, match="无法访问"):
-            await plugin.select(game, "@network/build")
+        assert game.session_id == "network/u"
+        assert await plugin.select(game, "") == (plugin.entries["network"], "")
+        assert await plugin.select(game, "@network/lobby") == (
+            plugin.entries["network"],
+            "lobby",
+        )
+        assert await plugin.select(game, "lobby") == (
+            plugin.entries["network"],
+            "lobby",
+        )
+        assert json.loads(await plugin.targets_tool(game)) == {
+            "targets": [
+                {
+                    "target": "network",
+                    "role": "velocity",
+                    "connected": True,
+                    "backends": ["network/lobby", "network/build"],
+                }
+            ]
+        }
 
-        await plugin.send_game_reply("network/lobby", "u", "hello")
+        await plugin.send_game_reply("network", "u", "hello")
         request.assert_awaited_with(
             "chat.send",
-            {"kind": "ai", "player": "u", "text": "hello", "target": "lobby"},
+            {"kind": "ai", "player": "u", "text": "hello"},
         )
 
     asyncio.run(check())

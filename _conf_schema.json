@@ -13,7 +13,7 @@
         "default": []
       },
       "cmd_white_black_list": {"type": "string", "description": "指令名单类型", "options": ["white", "black"], "labels": ["白名单", "黑名单"], "default": "white"},
-      "cmd_list": {"type": "list", "description": "指令名单", "hint": "用于模型工具的独立指令名单，填写指令名，例如 list、time。", "default": []}
+      "cmd_list": {"type": "list", "description": "指令名单", "hint": "用于模型工具的独立指令名单。写指令名对所有服务器生效，或用 @服务器:指令 / @代理/子服:指令 限定目标服，如 list、@survival:tp。", "default": []}
     }
   },
   "mc_servers": {
@@ -54,13 +54,13 @@
             "items": {
               "enabled": {"type": "bool", "description": "启用远程指令", "default": false},
               "cmd_white_black_list": {"type": "string", "description": "指令名单类型", "options": ["white", "black"], "labels": ["白名单", "黑名单"], "default": "white"},
-              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。填写指令名，例如 list、time。", "default": []},
-              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。填写指令名，例如 whitelist。", "default": []},
+              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 list、@survival:tp。", "default": []},
+              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 whitelist、@survival:give。", "default": []},
               "admin_umos": {"type": "list", "description": "管理员 UMO 列表", "hint": "自动包含 AstrBot 管理员。额外填写的是会话 UMO；填写群聊 UMO 会授权该群内所有成员。", "default": []},
               "custom_commands": {
                 "type": "list",
                 "description": "自定义指令",
-                "hint": "点「添加更多」逐条添加，或使用「批量导入」粘贴多行。每项一条映射，例如 时间 <&kind&><<>>time query {kind}。{sender} 取已绑定的游戏账号。",
+                "hint": "将群聊里的简短消息直接映射为 MC 控制台指令（无需 /mc 前缀）。格式：触发词 <&参数&><<>>服务端指令，例如 时间 <&kind&><<>>time query {kind}。详细用法见 README。",
                 "default": []
               }
             }
@@ -101,13 +101,13 @@
             "items": {
               "enabled": {"type": "bool", "description": "启用远程指令", "default": false},
               "cmd_white_black_list": {"type": "string", "description": "指令名单类型", "options": ["white", "black"], "labels": ["白名单", "黑名单"], "default": "white"},
-              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。填写指令名，例如 list、time。", "default": []},
-              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。填写指令名，例如 whitelist。", "default": []},
+              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 list、@survival:tp。", "default": []},
+              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 whitelist、@survival:give。", "default": []},
               "admin_umos": {"type": "list", "description": "管理员 UMO 列表", "hint": "自动包含 AstrBot 管理员。额外填写的是会话 UMO；填写群聊 UMO 会授权该群内所有成员。", "default": []},
               "custom_commands": {
                 "type": "list",
                 "description": "自定义指令",
-                "hint": "点「添加更多」逐条添加，或使用「批量导入」粘贴多行。每项一条映射，例如 时间 <&kind&><<>>time query {kind}。{sender} 取已绑定的游戏账号。",
+                "hint": "将群聊里的简短消息直接映射为 MC 控制台指令（无需 /mc 前缀）。格式：触发词 <&参数&><<>>[@目标服] 服务端指令，如 tp <&p&> <&x&> <&y&> <&z&><<>>@survival tp {p} {x} {y} {z}；不写 @目标服 会弹出子服选择，也可用 @<&server&> 动态传参。详见 README。",
                 "default": []
               }
             }
@@ -148,13 +148,13 @@
             "items": {
               "enabled": {"type": "bool", "description": "启用远程指令", "default": false},
               "cmd_white_black_list": {"type": "string", "description": "指令名单类型", "options": ["white", "black"], "labels": ["白名单", "黑名单"], "default": "white"},
-              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。填写指令名，例如 list、time。", "default": []},
-              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。填写指令名，例如 whitelist。", "default": []},
+              "cmd_list": {"type": "list", "description": "指令名单", "hint": "绑定会话内所有成员均可执行名单策略允许的指令。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 list、@survival:tp。", "default": []},
+              "admin_commands": {"type": "list", "description": "管理指令", "hint": "只允许管理员执行。写指令名默认全部服务器，或用 @服务器:指令 限定目标服，如 whitelist、@survival:give。", "default": []},
               "admin_umos": {"type": "list", "description": "管理员 UMO 列表", "hint": "自动包含 AstrBot 管理员。额外填写的是会话 UMO；填写群聊 UMO 会授权该群内所有成员。", "default": []},
               "custom_commands": {
                 "type": "list",
                 "description": "自定义指令",
-                "hint": "每项一条映射，例如 在线<<>>list。游戏账号绑定占位符需要适配器接入。",
+                "hint": "将群聊里的简短消息直接映射为 MC 控制台指令（无需 /mc 前缀）。格式：触发词 <&参数&><<>>服务端指令，例如 在线<<>>list。详细用法见 README。",
                 "default": []
               }
             }

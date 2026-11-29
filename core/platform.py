@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from astrbot.api.event import MessageChain
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import At, Plain
 from astrbot.api.platform import (
     AstrBotMessage,
     AstrMessageEvent,
@@ -22,7 +22,7 @@ from astrbot.api.platform import (
 )
 
 if TYPE_CHECKING:
-    from .main import MinecraftAdapter
+    from ..main import MinecraftAdapter
 
 runtime: MinecraftAdapter | None = None
 
@@ -32,7 +32,7 @@ runtime: MinecraftAdapter | None = None
     "Minecraft 游戏会话",
     {"type": "minecraft", "id": "minecraft", "enable": False},
     adapter_display_name="Minecraft",
-    logo_path="logo.png",
+    logo_path="../logo.png",
     support_streaming_message=False,
 )
 class MinecraftPlatform(Platform):
@@ -58,25 +58,30 @@ class MinecraftPlatform(Platform):
     async def terminate(self) -> None:
         self._closed.set()
 
-    def publish(self, endpoint: str, data: dict, *, ai: bool) -> None:
-        public = not ai or data.get("public") is True
+    def publish(
+        self, endpoint: str, data: dict, *, private: bool = False, wake: bool = False
+    ) -> None:
         player = data["uuid"]
-        session_id = f"{endpoint}/{'' if public else player}"
+        session_id = f"{endpoint}/{player}" if private else f"{endpoint}/"
         message = AstrBotMessage()
         message.type = (
-            MessageType.GROUP_MESSAGE if public else MessageType.FRIEND_MESSAGE
+            MessageType.FRIEND_MESSAGE if private else MessageType.GROUP_MESSAGE
         )
         message.self_id = self.meta().id
         message.session_id = session_id
         message.message_id = uuid4().hex
-        message.group = Group(endpoint, endpoint) if public else None
+        message.group = None if private else Group(endpoint, endpoint)
         message.sender = MessageMember(player, data["name"])
-        message.message = [Plain(data["text"])]
+        message.message = (
+            [At(qq=self.meta().id), Plain(data["text"])]
+            if (not private and wake)
+            else [Plain(data["text"])]
+        )
         message.message_str = data["text"]
         message.raw_message = data
         event = MinecraftEvent(self, message)
-        event.is_wake = ai
-        event.is_at_or_wake_command = ai
+        event.is_wake = private or wake
+        event.is_at_or_wake_command = private or wake
         self.commit_event(event)
 
     async def deliver(self, session_id: str, message_chain: MessageChain) -> None:

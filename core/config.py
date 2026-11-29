@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from string import Formatter
 
-from .actions import CommandList, CustomCommand, command_root, matches_root, parse_roots
+from .actions import CommandList, CustomCommand, command_root, matches_rule, parse_rules
 from .link import Endpoint, LinkError, endpoint_url, node_id
 from .native_link import NativeEndpoint
 
@@ -55,7 +55,7 @@ class ServerEntry:
     mark_option: str
     command_enabled: bool
     commands: CommandList
-    admin_commands: frozenset[str]
+    admin_commands: frozenset[tuple[str, str]]
     admin_umos: frozenset[str]
     custom_commands: dict[str, CustomCommand]
 
@@ -112,31 +112,39 @@ class ServerEntry:
         if mark_option not in ("emoji", "none"):
             raise ValueError("message.mark_option 只接受 emoji 或 none")
         rules = CommandList.parse(commands, "cmd")
-        admin_commands = parse_roots(
+        admin_commands = parse_rules(
             commands.get("admin_commands", []), "cmd.admin_commands"
         )
-        action_list = commands.get("custom_commands", [])
-        if not isinstance(action_list, list):
+        custom_list = commands.get("custom_commands", [])
+        if not isinstance(custom_list, list):
             raise TypeError("cmd.custom_commands must be a list")
-        actions = {}
+        custom_commands = {}
         triggers = set()
-        for action in action_list:
-            if not isinstance(action, (str, dict)):
-                raise TypeError("cmd.custom_commands contains an invalid action")
-            command = CustomCommand.parse(action)
+        for item in custom_list:
+            if not isinstance(item, str):
+                raise TypeError("cmd.custom_commands must contain strings")
+            command = CustomCommand.parse(item)
             try:
                 root = command_root(command.command)
             except LinkError as error:
-                raise ValueError(f"动作 {command.id} 的指令名无效") from error
-            if matches_root(admin_commands, root):
-                raise ValueError(f"动作 {command.id} 与 cmd.admin_commands 冲突")
-            if command.id in actions or (
-                command.trigger and command.trigger.casefold() in triggers
-            ):
-                raise ValueError(
-                    f"cmd.custom_commands 含重复的动作或触发词：{command.id}"
-                )
-            actions[command.id] = command
+                raise ValueError(f"自定义指令 {command.id} 的指令名无效") from error
+            conflict_endpoint, conflict_backend = "", ""
+            if command.target and not command.has_dynamic_target():
+                if "/" in command.target:
+                    conflict_endpoint, _, conflict_backend = command.target.partition(
+                        "/"
+                    )
+                elif role == "velocity" and command.target != endpoint.id:
+                    conflict_endpoint, conflict_backend = endpoint.id, command.target
+                else:
+                    conflict_endpoint = command.target
+            elif role != "velocity":
+                conflict_endpoint = endpoint.id
+            if matches_rule(admin_commands, root, conflict_endpoint, conflict_backend):
+                raise ValueError(f"自定义指令 {command.id} 与 cmd.admin_commands 冲突")
+            if command.id in custom_commands or command.trigger.casefold() in triggers:
+                raise ValueError(f"cmd.custom_commands 含重复的触发词：{command.id}")
+            custom_commands[command.id] = command
             triggers.add(command.trigger.casefold())
         return cls(
             endpoint,
@@ -153,5 +161,5 @@ class ServerEntry:
             rules,
             admin_commands,
             identifiers(commands, "admin_umos"),
-            actions,
+            custom_commands,
         )

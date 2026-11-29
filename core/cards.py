@@ -37,9 +37,12 @@ def _card_png(raw: bytes, *, skin: bool = False) -> str | None:
                 )
                 normalized = face.resize((64, 64), Image.Resampling.NEAREST)
             else:
-                if source.size != (64, 64):
+                width, height = source.size
+                if not (1 <= width <= 256 and 1 <= height <= 256):
                     return None
                 normalized = source.convert("RGBA")
+                if (width, height) != (64, 64):
+                    normalized = normalized.resize((64, 64), Image.Resampling.LANCZOS)
             png = BytesIO()
             normalized.save(png, format="PNG")
             return png.getvalue().hex()
@@ -49,7 +52,7 @@ def _card_png(raw: bytes, *, skin: bool = False) -> str | None:
 
 def server_icon(value: object) -> str | None:
     prefix = "data:image/png;base64,"
-    if not isinstance(value, str) or not value.startswith(prefix) or len(value) > 32768:
+    if not isinstance(value, str) or not value.startswith(prefix) or len(value) > 48000:
         return None
     try:
         return _card_png(base64.b64decode(value[len(prefix) :], validate=True))
@@ -124,7 +127,7 @@ async def render_card(model: dict) -> bytes | None:
 
         rendered = await asyncio.to_thread(
             typst.compile,
-            str(Path(__file__).with_name("card.typ")),
+            str(Path(__file__).resolve().parent.parent / "templates" / "card.typ"),
             format="png",
             ppi=144,
             sys_inputs={"card": json.dumps(model, ensure_ascii=False)},
