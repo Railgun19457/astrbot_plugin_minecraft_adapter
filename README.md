@@ -15,7 +15,7 @@
 
 ## 环境要求
 
-- **AstrBot**：`>= 4.30.0-beta.1`
+- **AstrBot**：`>= 4.30.0`
 - **Python 依赖**（见 `requirements.txt`）：`aiohttp>=3.11`、`cryptography>=44.0.3`、`mcstatus>=15.0,<16`、`Pillow`、`typst>=0.13`
 - **服务端插件**（使用适配器模式时）：[AstrBotAdapter v3.0.0+](https://github.com/Railgun19457/AstrBotAdapter)
 

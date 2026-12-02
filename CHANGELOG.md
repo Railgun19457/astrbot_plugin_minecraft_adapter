@@ -1,5 +1,9 @@
 # 更新日志
 
+## v3.0.2
+
+- 将最低 AstrBot 版本定为 4.30.0 正式版，使插件版本检查与 `MessageSession` 接口要求一致。
+
 ## v3.0.1
 
 - 将 `core/link.py` 统一改为使用 `astrbot.api.logger` 记录日志，符合 AstrBot 插件开发规范。
