@@ -1,7 +1,8 @@
 name: astrbot_plugin_minecraft_adapter
 display_name: Minecraft 适配器
 desc: 连接 Minecraft 服务器，提供消息互通、查询和游戏内 AI
-version: 3.0.2
+version: 3.0.3
 author: Railgun19457
 repo: https://github.com/Railgun19457/astrbot_plugin_minecraft_adapter
+category: game
 astrbot_version: ">=4.30.0"
