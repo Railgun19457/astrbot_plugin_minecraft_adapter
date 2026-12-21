@@ -118,7 +118,9 @@
       stack(
         spacing: 2pt,
         text(size: 11.5pt, weight: "bold", node.name),
-        caption(if node.version != "" { node.version } else { node.server_id }),
+        caption(if node.at("latency_ms", default: none) != none {
+          node.version + " · 延迟 " + str(node.latency_ms) + " ms"
+        } else if node.version != "" { node.version } else { node.server_id }),
       ),
       pill(
         if node.capacity != none { str(node.online) + " / " + str(node.capacity) + " 人" } else { str(node.online) + " 人" },
@@ -131,7 +133,8 @@
       if node.memory != none { stats.push(mini-stat("内存", node.memory)) }
       if node.uptime != none { stats.push(mini-stat("已运行", node.uptime, numeric: false)) }
       if stats.len() > 0 {
-        grid(columns: (1fr,) * stats.len(), gutter: 6pt, ..stats)
+        let widths = if stats.len() == 4 { (1fr, 1fr, 1fr, 1.4fr) } else { (1fr,) * stats.len() }
+        grid(columns: widths, gutter: 6pt, ..stats)
       }
     },
   ),
@@ -218,8 +221,9 @@
   )
   #v(11pt)
   #let groups = m.at("groups", default: ())
+  #let notice = m.at("notice", default: "")
   #if m.players.len() == 0 and groups.len() == 0 {
-    block(width: 100%, inset: 11pt, radius: 8pt, fill: surface-low, caption("当前没有在线玩家"))
+    block(width: 100%, inset: 11pt, radius: 8pt, fill: surface-low, caption(if notice != "" { notice } else { "当前没有在线玩家" }))
   } else if groups.len() > 0 {
     stack(
       spacing: 10pt,
@@ -236,9 +240,9 @@
   } else {
     roster-grid(m.players, show-server: true)
   }
-  #if m.remaining > 0 {
+  #if m.remaining > 0 and m.players.len() > 0 {
     v(8pt)
-    align(center, caption("另有 " + str(m.remaining) + " 名在线玩家"))
+    align(center, caption(if notice != "" { notice } else { "另有 " + str(m.remaining) + " 名在线玩家" }))
   }
 ]
 

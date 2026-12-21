@@ -17,7 +17,7 @@ from .core.actions import CommandList, CustomCommand, command_root, matches_rule
 from .core.cards import AvatarCache, render_card, server_icon
 from .core.config import ServerEntry, identifiers, object_section
 from .core.link import IdentityStore, Link, LinkError, node_id
-from .core.native_link import NativeEndpoint, NativeLink
+from .core.native_link import NativeEndpoint, NativeLink, ProbeEndpoint, ProbeLink
 from .tools.llm_tools import build_tools
 
 
@@ -39,7 +39,7 @@ class MinecraftAdapter(Star):
         super().__init__(context)
         self.config = config
         self.entries: dict[str, ServerEntry] = {}
-        self.links: dict[str, Link | NativeLink] = {}
+        self.links: dict[str, Link | NativeLink | ProbeLink] = {}
         self.tasks: list[asyncio.Task] = []
         self.avatars = AvatarCache()
         self.pending_choices: dict[
@@ -65,7 +65,9 @@ class MinecraftAdapter(Star):
                 if endpoint.id in self.entries:
                     raise ValueError(f"服务器 ID 重复：{endpoint.id}")
                 handler = partial(self.on_server_event, entry)
-                if isinstance(endpoint, NativeEndpoint):
+                if isinstance(endpoint, ProbeEndpoint):
+                    link = ProbeLink(endpoint)
+                elif isinstance(endpoint, NativeEndpoint):
                     link = NativeLink(
                         endpoint, handler if entry.player_events else None
                     )
@@ -89,9 +91,10 @@ class MinecraftAdapter(Star):
                 continue
             self.entries[endpoint.id] = entry
             self.links[endpoint.id] = link
-            self.tasks.append(
-                asyncio.create_task(link.serve(), name=f"minecraft:{endpoint.id}")
-            )
+            if not isinstance(link, ProbeLink):
+                self.tasks.append(
+                    asyncio.create_task(link.serve(), name=f"minecraft:{endpoint.id}")
+                )
         mc_platform.runtime = self
         if self.selected_tools:
             available = build_tools(self)
@@ -210,7 +213,7 @@ class MinecraftAdapter(Star):
         if event.get_platform_name() == "minecraft":
             endpoint = event.session_id.split("/", 1)[0]
             entry = self.entries.get(endpoint)
-            return [entry] if entry else []
+            return [entry] if entry and entry.endpoint.role != "probe" else []
         return [
             entry
             for entry in self.entries.values()
@@ -231,6 +234,8 @@ class MinecraftAdapter(Star):
         continuation: tuple[str, str] | None = None,
     ) -> tuple[ServerEntry, str]:
         entries = self.visible(event)
+        if continuation and continuation[0] not in ("status", "players"):
+            entries = [entry for entry in entries if entry.endpoint.role != "probe"]
         game = event.get_platform_name() == "minecraft"
         parts = event.session_id.split("/") if game else []
         current = parts[1] if len(parts) == 3 else ""
@@ -677,10 +682,12 @@ class MinecraftAdapter(Star):
         lines = [
             "/mc status [@服务器] · 查看状态",
             "/mc list [@服务器] · 查看在线玩家",
-            "/mc player [@服务器] <玩家> · 查看玩家详情",
         ]
+        if any(entry.endpoint.role != "probe" for entry in entries):
+            lines.append("/mc player [@服务器] <玩家> · 查看玩家详情")
         if any(
-            entry.endpoint.role != "native" and self.is_command_admin(event, entry)
+            entry.endpoint.role in ("standalone", "velocity")
+            and self.is_command_admin(event, entry)
             for entry in entries
         ):
             lines.append("/mc logs [@服务器] [行数] [关键词] · 查阅服务器日志")
@@ -750,6 +757,17 @@ class MinecraftAdapter(Star):
             return None
         return value[:16].replace("T", " ")
 
+    @staticmethod
+    def _status_version(node: dict) -> str:
+        version = f"{node.get('platform', '')} {node.get('minecraft', '')}".strip()
+        if (
+            "latency_ms" in node
+            and node.get("name")
+            and node["name"] != node["server_id"]
+        ):
+            return f"{node['server_id']} · {version}"
+        return version
+
     def _status_node(
         self,
         node: dict,
@@ -757,7 +775,7 @@ class MinecraftAdapter(Star):
         fallback_icon: str | None = None,
         include_assets: bool = False,
     ) -> dict:
-        version = f"{node.get('platform', '')} {node.get('minecraft', '')}".strip()
+        version = self._status_version(node)
         icon = None
         if include_assets:
             icon = server_icon(node.get("icon"))
@@ -775,6 +793,7 @@ class MinecraftAdapter(Star):
             "name": node.get("name") or node["server_id"],
             "server_id": node["server_id"],
             "version": version,
+            "latency_ms": node.get("latency_ms"),
             "online": node.get("online", 0),
             "capacity": node.get("capacity"),
             "reachable": bool(node.get("reachable", True)),
@@ -795,6 +814,10 @@ class MinecraftAdapter(Star):
             if node["capacity"] is not None
             else f"{node['online']} 人"
         ]
+        if node["latency_ms"] is not None:
+            if node["name"] != node["server_id"]:
+                parts.append(node["server_id"])
+            parts.append(f"探针延迟 {node['latency_ms']} ms")
         if node["tps"] is not None:
             parts.append(f"TPS {node['tps']}")
         if node["mspt"] is not None:
@@ -815,7 +838,9 @@ class MinecraftAdapter(Star):
                 connected = [
                     entry
                     for entry in entries
-                    if isinstance(self.links.get(entry.endpoint.id), NativeLink)
+                    if isinstance(
+                        self.links.get(entry.endpoint.id), (NativeLink, ProbeLink)
+                    )
                     or self.links[entry.endpoint.id].ready.is_set()
                 ]
                 if not connected:
@@ -828,14 +853,20 @@ class MinecraftAdapter(Star):
                     return_exceptions=True,
                 )
                 nodes: list[dict] = []
-                offline_servers: list[str] = []
+                offline_servers = [
+                    entry.endpoint.id for entry in entries if entry not in connected
+                ]
                 total_online = 0
                 total_capacity = 0
                 has_capacity = False
                 hero_icon = None
                 for entry, item in zip(connected, results, strict=True):
                     if isinstance(item, Exception):
-                        offline_servers.append(entry.endpoint.id)
+                        offline_servers.append(
+                            entry.endpoint.label
+                            if isinstance(entry.endpoint, ProbeEndpoint)
+                            else entry.endpoint.id
+                        )
                         continue
                     item_icon = server_icon(item.get("icon")) if assets else None
                     if hero_icon is None and item_icon is not None:
@@ -863,7 +894,9 @@ class MinecraftAdapter(Star):
                             )
                         )
                 if not nodes:
-                    raise LinkError("offline", "当前没有已连接的服务器")
+                    raise LinkError(
+                        "offline", "当前无法连接：" + "、".join(offline_servers)
+                    )
                 card = {
                     "layout": "status",
                     "title": "服务器总览",
@@ -894,7 +927,12 @@ class MinecraftAdapter(Star):
 
             entry, backend = await self.select(event, target, ("status", ""))
             data = await self.query(entry, backend, "server.status", request)
-            version = f"{data['platform']} {data.get('minecraft', '')}".strip()
+            version = self._status_version(data)
+            motd = data.get("motd", "")
+            if isinstance(entry.endpoint, ProbeEndpoint) and not entry.endpoint.name:
+                first, _, rest = motd.strip().partition("\n")
+                if " ".join(first.split()) == data["name"]:
+                    motd = rest.strip()
             availability = (
                 ("可达" if data["reachable"] else "探测不可达")
                 if "reachable" in data
@@ -912,6 +950,10 @@ class MinecraftAdapter(Star):
                 memory_value, memory_unit = ("—", "")
             metrics = []
             text_metrics = []
+            if "latency_ms" in data:
+                latency = str(data["latency_ms"])
+                metrics.append(("speed", "延迟", latency, "ms"))
+                text_metrics.append(("延迟", latency + " ms"))
             if "uptime_seconds" in data:
                 uptime = self.format_uptime(data["uptime_seconds"])
                 metrics.extend(
@@ -957,7 +999,7 @@ class MinecraftAdapter(Star):
                 "metrics": metrics,
                 "icon": main_icon,
                 "availability": availability,
-                "motd": data.get("motd", ""),
+                "motd": motd,
                 "servers": connected_children,
                 "offline_servers": offline_children,
                 "proxy_count": bool(backend) and data.get("source") != "adapter",
@@ -976,8 +1018,8 @@ class MinecraftAdapter(Star):
                 rows.append(("探测", availability))
             if "proxy_online" in data:
                 rows.append(("代理在线", str(data["proxy_online"])))
-            if data.get("motd"):
-                rows.append(("MOTD", data["motd"]))
+            if motd:
+                rows.append(("MOTD", motd))
             if data.get("reported_online") is not None and capacity is not None:
                 rows.append(("子服报告", f"{data['reported_online']} / {capacity}"))
                 card["reported_players"] = f"{data['reported_online']} / {capacity}"
@@ -1017,6 +1059,13 @@ class MinecraftAdapter(Star):
                 for player, avatar in zip(players, avatars, strict=True)
             ]
             remaining = max(0, data["total"] - len(roster))
+            notice = ""
+            if data.get("source") == "ping" and len(data["players"]) < data["total"]:
+                notice = (
+                    f"仅展示服务器公开的 {len(roster)} 名玩家"
+                    if data["players"]
+                    else "服务器未公开玩家名单"
+                )
             grouped_map: dict[str, list[dict]] = {}
             if not backend and any(item["server"] for item in roster):
                 for item in roster:
@@ -1026,15 +1075,17 @@ class MinecraftAdapter(Star):
                 {"server": name, "players": members}
                 for name, members in sorted(grouped_map.items())
             ]
+            title = f"{entry.endpoint.id}/{backend}" if backend else entry.endpoint.id
+            if entry.endpoint.role == "probe" and data["name"] != title:
+                title = f"{data['name']} · {title}"
             card = {
                 "layout": "roster",
-                "title": f"{entry.endpoint.id}/{backend}"
-                if backend
-                else entry.endpoint.id,
+                "title": title,
                 "online": data["total"],
                 "players": roster,
                 "groups": groups,
                 "remaining": remaining,
+                "notice": notice,
             }
             rows = [("在线", str(data["total"]))]
             if groups:
@@ -1057,7 +1108,7 @@ class MinecraftAdapter(Star):
                     for p in roster
                 ]
                 if remaining:
-                    names.append(f"另有 {remaining} 人")
+                    names.append(notice or f"另有 {remaining} 人")
                 rows.append(("玩家", "、".join(names) or "暂无"))
             yield await self.display(event, card, rows)
         except LinkError as error:
@@ -1230,10 +1281,13 @@ class MinecraftAdapter(Star):
                     )
                 else:
                     backends = await self.proxy_backends(entry)
+            link = self.links[endpoint]
             return {
                 "target": endpoint,
                 "role": entry.endpoint.role,
-                "connected": self.links[endpoint].ready.is_set(),
+                "connected": link.connected
+                if isinstance(link, ProbeLink)
+                else link.ready.is_set(),
                 "backends": [f"{endpoint}/{backend}" for backend in backends],
             }
 

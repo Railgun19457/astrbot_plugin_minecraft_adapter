@@ -7,9 +7,12 @@ import re
 import struct
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import ClassVar, TypeVar
+from urllib.parse import urlsplit
 
 from mcstatus import JavaServer
+from mcstatus.responses import JavaStatusResponse
 
 from .actions import PLAYER_NAME, command_root
 from .link import EventHandler, LinkError, node_id
@@ -89,6 +92,118 @@ async def _probe(operation: Awaitable[_T]) -> _T | None:
             return await operation
     except (OSError, EOFError, ValueError, LookupError, TypeError, struct.error):
         return None
+
+
+def _ping_status(ping: JavaStatusResponse) -> dict:
+    info = {
+        "source": "ping",
+        "minecraft": ping.version.name[:128],
+        "online": ping.players.online,
+        "capacity": ping.players.max,
+        "motd": ping.motd.to_plain()[:200],
+    }
+    if isinstance(ping.icon, str) and len(ping.icon) <= 32_768:
+        info["icon"] = ping.icon
+    return info
+
+
+def _ping_players(ping: JavaStatusResponse) -> list[dict]:
+    return [
+        {"name": player.name, "uuid": player.id}
+        for player in ping.players.sample or []
+        if isinstance(player.name, str)
+        and PLAYER_NAME.fullmatch(player.name)
+        and isinstance(player.id, str)
+    ]
+
+
+@dataclass(frozen=True)
+class ProbeEndpoint:
+    id: str
+    name: str = ""
+    role: ClassVar[str] = "probe"
+
+    @classmethod
+    def parse(cls, address: object, name: object = "") -> "ProbeEndpoint":
+        if not isinstance(name, str):
+            raise ValueError("服务器名称必须为文本")
+        address = address.strip() if isinstance(address, str) else ""
+        if not re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,253}|\[[0-9a-fA-F:.]+\](?::\d+)?", address
+        ):
+            raise ValueError("请填写服务器域名或 IP，可附加端口")
+        parsed = urlsplit("//" + address)
+        if not parsed.hostname or address.endswith(":") or parsed.port == 0:
+            raise ValueError("无效的服务器地址或端口")
+        return cls(address, " ".join(name.split()))
+
+    @property
+    def label(self) -> str:
+        return f"{self.name}（{self.id}）" if self.name else self.id
+
+
+class ProbeLink:
+    """One on-demand Java server list ping supplies both read-only queries."""
+
+    def __init__(self, endpoint: ProbeEndpoint):
+        self.endpoint = endpoint
+        self._lock = asyncio.Lock()
+        self._expires = 0.0
+        self._cache: dict[str, dict] = {}
+
+    @property
+    def connected(self) -> bool | None:
+        return bool(self._cache) if monotonic() < self._expires else None
+
+    async def request(self, operation: str, data: dict | None = None) -> dict:
+        if operation not in ("server.status", "player.list"):
+            raise LinkError("unsupported", "服务器探针仅支持查询状态和在线名单")
+        async with self._lock:
+            if monotonic() >= self._expires:
+                try:
+                    async with asyncio.timeout(4):
+                        self._cache = await self._fetch()
+                except Exception:
+                    # DNS, transport and third-party status decoding can all fail.
+                    self._cache = {}
+                self._expires = monotonic() + 10
+            if not self._cache:
+                raise LinkError(
+                    "offline", f"{self.endpoint.label} 暂时无法连接或未开放状态查询"
+                )
+            return self._cache[operation]
+
+    async def _fetch(self) -> dict[str, dict]:
+        address = self.endpoint.id
+        game = await JavaServer.async_lookup(address)
+        ping = await game.async_status(tries=1)
+        total = ping.players.online
+        if not all(
+            type(n) is int and 0 <= n <= 2**31 - 1 for n in (total, ping.players.max)
+        ):
+            raise ValueError("Invalid server player counts")
+        status = _ping_status(ping)
+        first_line = status["motd"].strip().partition("\n")[0]
+        title = " ".join(first_line.split())
+        if len(title) > 40:
+            title = title[:39] + "…"
+        name = self.endpoint.name or title or address
+        return {
+            "server.status": {
+                **status,
+                "name": name,
+                "server_id": address,
+                "platform": "服务器探针",
+                "reachable": True,
+                "latency_ms": round(ping.latency),
+            },
+            "player.list": {
+                "name": name,
+                "source": "ping",
+                "total": total,
+                "players": _ping_players(ping)[: min(250, total)],
+            },
+        }
 
 
 class NativeLink:
@@ -253,15 +368,7 @@ class NativeLink:
             "reachable": True,
         }
         if ping is not None:
-            info.update(
-                source="ping",
-                minecraft=ping.version.name[:128],
-                online=ping.players.online,
-                capacity=ping.players.max,
-                motd=ping.motd.to_plain()[:200],
-            )
-            if ping.icon and len(ping.icon) <= 32_768:
-                info["icon"] = ping.icon
+            info.update(_ping_status(ping))
         elif query is not None:
             info.update(
                 source="query",
@@ -304,11 +411,7 @@ class NativeLink:
             if ping is None:
                 raise failure or LinkError("offline", "服务器在线名单当前不可用")
             total = ping.players.online
-            rows = [
-                {"name": player.name, "uuid": player.id}
-                for player in ping.players.sample or []
-                if PLAYER_NAME.fullmatch(player.name)
-            ]
+            rows = _ping_players(ping)
             source = "ping"
         self.ready.set()
         return {"total": total, "players": rows[:250], "source": source}

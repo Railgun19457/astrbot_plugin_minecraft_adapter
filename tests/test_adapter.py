@@ -77,8 +77,15 @@ def test_saved_templates_scope_connections_and_queries(tmp_path, monkeypatch):
         assert "enabled" not in schema
         assert schema["text2image"]["default"] is True
         templates = schema["mc_servers"]["templates"]
-        assert set(templates) == {"standalone", "velocity", "native"}
-        for template in templates.values():
+        assert set(templates) == {"standalone", "velocity", "native", "probe"}
+        assert list(templates["probe"]["items"]) == [
+            "name",
+            "address",
+            "target_sessions",
+        ]
+        assert templates["probe"]["items"]["name"]["default"] == ""
+        for key in ("standalone", "velocity", "native"):
+            template = templates[key]
             assert "text2image" not in template["items"]
             assert template["items"]["enabled"]["default"]
             assert "role" not in template["items"]["server"]["items"]

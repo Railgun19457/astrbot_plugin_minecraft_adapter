@@ -114,6 +114,16 @@
           }
         }
       },
+      "probe": {
+        "name": "服务器探针（Java 版）",
+        "display_item": "address",
+        "hint": "仅查询状态和公开玩家名单，无需安装服务端插件。",
+        "items": {
+          "name": {"type": "string", "description": "服务器名称（可选）", "hint": "留空时取 MOTD 的首个非空行。没有 MOTD 时显示服务器地址。", "default": ""},
+          "address": {"type": "string", "description": "服务器地址", "hint": "填写域名或 IP，可带端口，例如 play.example.com:25565。省略端口时支持 SRV。", "default": ""},
+          "target_sessions": {"type": "list", "description": "绑定会话 UMO", "hint": "每项填写一个会话，例如 onebot:GroupMessage:123456。", "default": []}
+        }
+      },
       "native": {
         "name": "原生直连（Ping / Query / RCON）",
         "display_item": "server.server_id",

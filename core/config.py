@@ -5,7 +5,7 @@ from string import Formatter
 
 from .actions import CommandList, CustomCommand, command_root, matches_rule, parse_rules
 from .link import Endpoint, LinkError, endpoint_url, node_id
-from .native_link import NativeEndpoint
+from .native_link import NativeEndpoint, ProbeEndpoint
 
 DEFAULT_CHAT_FORMAT = "[{server}] {player}：{message}"
 CHAT_FIELDS = {
@@ -45,7 +45,7 @@ def flag(data: dict, name: str, default: bool = False) -> bool:
 
 @dataclass(frozen=True)
 class ServerEntry:
-    endpoint: Endpoint | NativeEndpoint
+    endpoint: Endpoint | NativeEndpoint | ProbeEndpoint
     sessions: frozenset[str]
     prefix: str
     bridge: bool
@@ -61,10 +61,29 @@ class ServerEntry:
 
     @classmethod
     def parse(cls, row: dict) -> "ServerEntry":
+        role = row.get("__template_key")
+        if role == "probe":
+            sessions = identifiers(row, "target_sessions")
+            if not sessions:
+                raise ValueError("请为服务器探针绑定至少一个会话")
+            return cls(
+                endpoint=ProbeEndpoint.parse(row.get("address"), row.get("name", "")),
+                sessions=sessions,
+                prefix="",
+                bridge=False,
+                player_events=False,
+                ai=False,
+                chat_format=DEFAULT_CHAT_FORMAT,
+                mark_option="none",
+                command_enabled=False,
+                commands=CommandList.parse({}, "cmd"),
+                admin_commands=frozenset(),
+                admin_umos=frozenset(),
+                custom_commands={},
+            )
         server = object_section(row, "server")
         message = object_section(row, "message")
         commands = object_section(row, "cmd")
-        role = row.get("__template_key")
         if role == "native":
             endpoint = NativeEndpoint.parse(server)
         elif role in ("standalone", "velocity"):
@@ -88,7 +107,7 @@ class ServerEntry:
                 pair_code,
             )
         else:
-            raise ValueError("请选择独立服、Velocity 群组服或原生直连模板")
+            raise ValueError("请选择独立服、Velocity 群组服、服务器探针或原生直连模板")
         prefix = message.get("auto_forward_prefix", "*")
         if not isinstance(prefix, str):
             raise TypeError("message.auto_forward_prefix must be text")
