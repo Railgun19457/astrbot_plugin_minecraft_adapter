@@ -211,15 +211,7 @@
   grid(columns: if wide { (1fr,) } else { (1fr, 1fr) }, gutter: 7pt, ..players.map(p => roster-item(p, show-server: show-server)))
 })
 
-#let roster-card(m) = sheet[
-  #grid(
-    columns: (1fr, auto), column-gutter: 8pt, align: horizon,
-    stack(spacing: 4pt, title("在线玩家"), caption(m.title)),
-    block(inset: (x: 9pt, y: 5pt), radius: 8pt, fill: primary-container)[
-      #text(fill: primary, weight: "semibold", str(m.online) + " 人")
-    ],
-  )
-  #v(11pt)
+#let roster-section(m) = [
   #let groups = m.at("groups", default: ())
   #let notice = m.at("notice", default: "")
   #if m.players.len() == 0 and groups.len() == 0 {
@@ -243,6 +235,37 @@
   #if m.remaining > 0 and m.players.len() > 0 {
     v(8pt)
     align(center, caption(if notice != "" { notice } else { "另有 " + str(m.remaining) + " 名在线玩家" }))
+  }
+]
+
+#let roster-card(m) = sheet[
+  #grid(
+    columns: (1fr, auto), column-gutter: 8pt, align: horizon,
+    stack(spacing: 4pt, title("在线玩家"), caption(m.title)),
+    block(inset: (x: 9pt, y: 5pt), radius: 8pt, fill: primary-container)[
+      #text(fill: primary, weight: "semibold", str(m.online) + " 人")
+    ],
+  )
+  #v(11pt)
+  #if "sections" in m {
+    stack(
+      spacing: 12pt,
+      ..m.sections.map(section => stack(
+        spacing: 7pt,
+        grid(
+          columns: (1fr, auto), column-gutter: 8pt, align: horizon,
+          text(size: 11.5pt, weight: "bold", section.title),
+          pill(str(section.online) + " 人"),
+        ),
+        roster-section(section),
+      )),
+    )
+    if m.offline_servers.len() > 0 {
+      v(10pt)
+      caption("查询失败：" + m.offline_servers.join("、"))
+    }
+  } else {
+    roster-section(m)
   }
 ]
 

@@ -681,7 +681,7 @@ class MinecraftAdapter(Star):
             return
         lines = [
             "/mc status [@服务器] · 查看状态",
-            "/mc list [@服务器] · 查看在线玩家",
+            "/mc list [@服务器] · 查看在线玩家，默认汇总全部绑定服",
         ]
         if any(entry.endpoint.role != "probe" for entry in entries):
             lines.append("/mc player [@服务器] <玩家> · 查看玩家详情")
@@ -1030,86 +1030,136 @@ class MinecraftAdapter(Star):
         except LinkError as error:
             yield event.plain_result(str(error))
 
+    async def _roster_section(
+        self, entry: ServerEntry, backend: str, assets: bool
+    ) -> tuple[dict, list[tuple[str, str]]]:
+        data = await self.query(
+            entry,
+            backend,
+            "player.list",
+            {"include_ping": True, "include_assets": assets},
+        )
+        players = data["players"][:30]
+        avatars = (
+            await self.avatars.avatars([player.get("skin") for player in players])
+            if assets
+            else [None] * len(players)
+        )
+        roster = [
+            {
+                "name": player["name"],
+                "avatar": avatar,
+                "server": player.get("server", "") if not backend else "",
+                "ping": f"{player['ping']} ms"
+                if player.get("ping") is not None
+                else None,
+            }
+            for player, avatar in zip(players, avatars, strict=True)
+        ]
+        remaining = max(0, data["total"] - len(roster))
+        notice = ""
+        if data.get("source") == "ping" and len(data["players"]) < data["total"]:
+            notice = (
+                f"仅展示服务器公开的 {len(roster)} 名玩家"
+                if data["players"]
+                else "服务器未公开玩家名单"
+            )
+        grouped_map: dict[str, list[dict]] = {}
+        if not backend and any(item["server"] for item in roster):
+            for item in roster:
+                key = item["server"] or "未分配"
+                grouped_map.setdefault(key, []).append(item)
+        groups = [
+            {"server": name, "players": members}
+            for name, members in sorted(grouped_map.items())
+        ]
+        title = f"{entry.endpoint.id}/{backend}" if backend else entry.endpoint.id
+        if entry.endpoint.role == "probe" and data["name"] != title:
+            title = f"{data['name']} · {title}"
+        card = {
+            "layout": "roster",
+            "title": title,
+            "online": data["total"],
+            "players": roster,
+            "groups": groups,
+            "remaining": remaining,
+            "notice": notice,
+        }
+        rows = []
+        if groups:
+            for group in groups:
+                members = [
+                    f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
+                    for p in group["players"]
+                ]
+                rows.append(
+                    (
+                        f"{group['server']}（{len(group['players'])} 人）",
+                        "、".join(members),
+                    )
+                )
+            if remaining:
+                rows.append(("其他", f"另有 {remaining} 人"))
+        else:
+            names = [
+                f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
+                for p in roster
+            ]
+            if remaining:
+                names.append(notice or f"另有 {remaining} 人")
+            rows.append(("玩家", "、".join(names) or "暂无"))
+        return card, rows
+
     @mc.command("list")
     async def players(self, event: AstrMessageEvent, target: str = ""):
         try:
-            entry, backend = await self.select(event, target, ("players", ""))
             assets = self.uses_cards(event)
-            data = await self.query(
-                entry,
-                backend,
-                "player.list",
-                {"include_ping": True, "include_assets": assets},
+            entries = self.visible(event)
+            if target or len(entries) <= 1:
+                entry, backend = await self.select(event, target, ("players", ""))
+                card, rows = await self._roster_section(entry, backend, assets)
+                rows.insert(0, ("在线", str(card["online"])))
+                yield await self.display(event, card, rows)
+                return
+
+            results = await asyncio.gather(
+                *(self._roster_section(entry, "", assets) for entry in entries),
+                return_exceptions=True,
             )
-            players = data["players"][:30]
-            avatars = (
-                await self.avatars.avatars([player.get("skin") for player in players])
-                if assets
-                else [None] * len(players)
-            )
-            roster = [
-                {
-                    "name": player["name"],
-                    "avatar": avatar,
-                    "server": player.get("server", "") if not backend else "",
-                    "ping": f"{player['ping']} ms"
-                    if player.get("ping") is not None
-                    else None,
-                }
-                for player, avatar in zip(players, avatars, strict=True)
-            ]
-            remaining = max(0, data["total"] - len(roster))
-            notice = ""
-            if data.get("source") == "ping" and len(data["players"]) < data["total"]:
-                notice = (
-                    f"仅展示服务器公开的 {len(roster)} 名玩家"
-                    if data["players"]
-                    else "服务器未公开玩家名单"
-                )
-            grouped_map: dict[str, list[dict]] = {}
-            if not backend and any(item["server"] for item in roster):
-                for item in roster:
-                    key = item["server"] or "未分配"
-                    grouped_map.setdefault(key, []).append(item)
-            groups = [
-                {"server": name, "players": members}
-                for name, members in sorted(grouped_map.items())
-            ]
-            title = f"{entry.endpoint.id}/{backend}" if backend else entry.endpoint.id
-            if entry.endpoint.role == "probe" and data["name"] != title:
-                title = f"{data['name']} · {title}"
+            sections = []
+            offline = []
+            rows = []
+            for entry, result in zip(entries, results, strict=True):
+                if isinstance(result, Exception):
+                    endpoint = entry.endpoint
+                    offline.append(
+                        endpoint.label
+                        if isinstance(endpoint, ProbeEndpoint)
+                        else endpoint.id
+                    )
+                    if not isinstance(result, LinkError):
+                        logger.warning(
+                            f"Minecraft {endpoint.id} 玩家名单查询失败：{result}"
+                        )
+                    continue
+                section, details = result
+                sections.append(section)
+                rows.append((section["title"], f"{section['online']} 人"))
+                rows.extend(details)
+
+            if not sections:
+                raise LinkError("offline", "无法获取玩家名单：" + "、".join(offline))
+            total = sum(section["online"] for section in sections)
+            rows.insert(0, ("在线合计", f"{total} 人"))
+            if offline:
+                rows.append(("查询失败", "、".join(offline)))
             card = {
                 "layout": "roster",
-                "title": title,
-                "online": data["total"],
-                "players": roster,
-                "groups": groups,
-                "remaining": remaining,
-                "notice": notice,
+                "title": f"服务器总览 · 已查询 {len(sections)}/{len(entries)} 台",
+                "online": total,
+                "sections": sections,
+                "offline_servers": offline,
             }
-            rows = [("在线", str(data["total"]))]
-            if groups:
-                for group in groups:
-                    members = [
-                        f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
-                        for p in group["players"]
-                    ]
-                    rows.append(
-                        (
-                            f"{group['server']}（{len(group['players'])} 人）",
-                            "、".join(members),
-                        )
-                    )
-                if remaining:
-                    rows.append(("其他", f"另有 {remaining} 人"))
-            else:
-                names = [
-                    f"{p['name']}（{p['ping']}）" if p["ping"] else p["name"]
-                    for p in roster
-                ]
-                if remaining:
-                    names.append(notice or f"另有 {remaining} 人")
-                rows.append(("玩家", "、".join(names) or "暂无"))
             yield await self.display(event, card, rows)
         except LinkError as error:
             yield event.plain_result(str(error))

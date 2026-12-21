@@ -304,6 +304,86 @@ def test_queries_render_images_and_keep_plain_text(
     asyncio.run(check())
 
 
+def test_list_combines_velocity_probe_and_unavailable_servers():
+    async def check():
+        session = "onebot:GroupMessage:1"
+        event = SimpleNamespace(
+            get_platform_name=lambda: "onebot",
+            unified_msg_origin=session,
+            get_sender_id=lambda: "user",
+            plain_result=str,
+            chain_result=lambda chain: chain,
+        )
+        plugin = main.MinecraftAdapter(SimpleNamespace(), {"text2image": False})
+        plugin.entries["Velocity"] = ServerEntry.parse(
+            {
+                "__template_key": "velocity",
+                "server": {
+                    "server_id": "Velocity",
+                    "url": "ws://localhost:8765/astrbot",
+                },
+                "message": {"target_sessions": [session]},
+            }
+        )
+        plugin.links["Velocity"] = SimpleNamespace(
+            request=AsyncMock(
+                return_value={
+                    "total": 2,
+                    "players": [
+                        {"name": "Alex", "server": "Lobby", "ping": 12},
+                        {"name": "Steve", "server": "Creative"},
+                    ],
+                }
+            )
+        )
+        for address, name in [
+            ("play.example.com", "群友服"),
+            ("down.example.com", "维护服"),
+        ]:
+            plugin.entries[address] = ServerEntry.parse(
+                {
+                    "__template_key": "probe",
+                    "address": address,
+                    "name": name,
+                    "target_sessions": [session],
+                }
+            )
+        probe = AsyncMock(
+            return_value={"total": 5, "players": [], "source": "ping", "name": "群友服"}
+        )
+        plugin.links["play.example.com"] = SimpleNamespace(request=probe)
+        plugin.links["down.example.com"] = SimpleNamespace(
+            request=AsyncMock(side_effect=LinkError("offline", "不可达"))
+        )
+        result = await anext(plugin.players(event))
+        assert not plugin.pending_choices
+        for text in (
+            "在线合计：7 人",
+            "Velocity",
+            "Lobby",
+            "Creative",
+            "Alex（12 ms）",
+            "Steve",
+            "群友服",
+            "服务器未公开玩家名单",
+            "查询失败：维护服",
+        ):
+            assert text in result
+        plugin.config["text2image"] = True
+        assert isinstance((await anext(plugin.players(event)))[0], Image)
+        plugin.config["text2image"] = False
+        probe.reset_mock()
+        result = await anext(plugin.players(event, "@Velocity"))
+        assert "Lobby" in result and "群友服" not in result
+        probe.assert_not_awaited()
+        plugin.links["Velocity"].request.side_effect = LinkError("offline", "不可达")
+        probe.side_effect = LinkError("offline", "不可达")
+        assert "无法获取玩家名单" in await anext(plugin.players(event))
+        await plugin.avatars.close()
+
+    asyncio.run(check())
+
+
 def test_minecraft_icon_and_skin_face():
     skin = PixelImage.new("RGBA", (64, 64))
     skin.paste("#3456A0", (8, 8, 16, 16))
