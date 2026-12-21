@@ -1074,8 +1074,6 @@ class MinecraftAdapter(Star):
             for name, members in sorted(grouped_map.items())
         ]
         title = f"{entry.endpoint.id}/{backend}" if backend else entry.endpoint.id
-        if entry.endpoint.role == "probe" and data["name"] != title:
-            title = f"{data['name']} · {title}"
         card = {
             "layout": "roster",
             "title": title,
@@ -1085,6 +1083,10 @@ class MinecraftAdapter(Star):
             "remaining": remaining,
             "notice": notice,
         }
+        if entry.endpoint.role == "probe" and data["name"] != entry.endpoint.id:
+            card.update(
+                title=f"{data['name']} · {title}", name=data["name"], address=title
+            )
         rows = []
         if groups:
             for group in groups:
